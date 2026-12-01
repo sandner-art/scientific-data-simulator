@@ -82,6 +82,7 @@ VLLM_VERSION = ""         # empty: the newest (recorded in plan.json); the GPU n
 WEIGHTS_IN_OUTPUT = False # True: also keep the 8 GB of weights in this output (a fallback for the GPU notebook)
 REUSE_QUESTIONS = True    # finish: reuse an attached earlier finish's questions if they cover the same repositories
 BOOTSTRAP = 2000          # finish: resamples of repositories for the 95 % intervals
+BOOTSTRAP_REPEATS = 10    # finish: cross-fitting draws per resample (10-20 minutes in all)
 ISG_PACKAGES = ["numpy==2.4.0", "pandas==2.3.3", "scipy==1.17.0", "transformers==4.57.3", "XlsxWriter==3.2.9",
                 "huggingface_hub<1.0"]
 TORCH_CPU = "torch==2.9.1"
@@ -148,9 +149,9 @@ if MODE == "finish":
     if not reused:   # ISG's question generation: CPU, hours for a few hundred repositories
         sh(f"cd {code}/isg && {py} scripts/2_generate_questions.py --cache-dir {data} --n-seeded-samples 5 "
            f"> {OUT}/questions.log 2>&1")
-    # the audit, with 95 % intervals over repositories (--bootstrap, a few minutes)
+    # the audit, with 95 % intervals over repositories (--bootstrap)
     sh(f"{py} {code}/sds/tools/audit_isg.py audit --isg {code}/isg --qa {data}/qa --complete-prefix "
-       f"--bootstrap {BOOTSTRAP} --out {OUT}/results")
+       f"--bootstrap {BOOTSTRAP} --bootstrap-repeats {BOOTSTRAP_REPEATS} --out {OUT}/results")
     # the generation record: every attached generate output (with earlier sessions' logs) in one report
     sources = sorted({os.path.dirname(os.path.dirname(p))
                       for p in glob.glob("/kaggle/input/**/fs/regeneration_manifest*.json", recursive=True)

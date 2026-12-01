@@ -115,7 +115,8 @@ Keep all three private: the repositories and questions hold the answers.
 
 **Intervals.** Questions about one repository share its data and are not independent, so the audit's
 95 % intervals resample whole repositories (`scidatasim.diagnostics.cluster_bootstrap`, 2,000
-resamples by default) and refit every policy in each resample; the cross-fitting halves also split
+resamples by default) and refit every policy in each resample, averaging 10 cross-fitting draws
+(fewer draws let the random half-splits widen the intervals and pull them down); the cross-fitting halves also split
 repositories, not items. The report lists the paper's models whose reported accuracy lies inside a
 policy's interval. At home, from the finish output's `isgdata`:
 

@@ -376,12 +376,15 @@ def accuracy(items, per_item: Dict[str, float]) -> Dict[str, Any]:
     return out
 
 
-def bootstrap_intervals(items: Sequence[Dict[str, Any]], n_resamples: int = 2000, repeats: int = 2, seed: int = 7,
+def bootstrap_intervals(items: Sequence[Dict[str, Any]], n_resamples: int = 2000, repeats: int = 10, seed: int = 7,
                         confidence: float = 0.95) -> Dict[str, Any]:
     """95 % intervals that resample whole repositories (questions about one repository are not
     independent), refitting every policy on each resample so the interval includes what the policy
     learns. Accuracy overall and per category under both graders, abstention precision and recall,
-    and the unanswerable share."""
+    and the unanswerable share. Each resample averages ``repeats`` cross-fitting draws: with few
+    draws the random half-splits add their own noise (a type's majority answer can flip between
+    halves), which widens the interval and pulls its lower end down - toward "a model is inside the
+    interval" - so the default is 10."""
     from scidatasim.diagnostics.stats import cluster_bootstrap
     clusters = [repository(i) for i in items]
     counter = {"n": 0}
@@ -1195,8 +1198,8 @@ def main(argv=None) -> int:
     a.add_argument("--permutations", type=int, default=200)
     a.add_argument("--bootstrap", type=int, default=2000,
                    help="resamples for 95 %% intervals over repositories (0: none)")
-    a.add_argument("--bootstrap-repeats", type=int, default=2,
-                   help="cross-fitting draws inside each resample")
+    a.add_argument("--bootstrap-repeats", type=int, default=10,
+                   help="cross-fitting draws inside each resample (fewer: faster, but wider intervals)")
     a.add_argument("--repeats", type=int, default=20, help="random halves for the blind policies")
     a.add_argument("--out", default=os.path.join("experiments_output", "isg"))
     gsub = sub.add_parser("generate", help="regenerate the repositories the 500 items use (GPU)")
