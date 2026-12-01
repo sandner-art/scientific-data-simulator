@@ -348,7 +348,7 @@ def test_isg_seeds_check_and_blind_baselines(tmp_path):
     ig = _tool("audit_isg")
     qa_dir, seeds = make_isg(str(tmp_path), np.random.default_rng(5))
     out = tmp_path / "out"
-    assert ig.main(["audit", "--seeds", seeds, "--qa", qa_dir, "--out", str(out), "--permutations", "40",
+    assert ig.main(["audit", "--bootstrap", "0", "--seeds", seeds, "--qa", qa_dir, "--out", str(out), "--permutations", "40",
                     "--repeats", "10"]) == 0
     r = json.loads((out / "isg_audit.json").read_text())
     assert r["seeds_check"]["n_keys"] == 241 and r["seeds_check"]["types"]["get_abstract"]["seeds_txt"] == 0
@@ -368,7 +368,7 @@ def test_isg_seeds_check_and_blind_baselines(tmp_path):
     md = (out / "isg_audit.md").read_text()
     assert "Table 7" in md and "Blind baselines" in md and "Grading rules" in md
     # the same files twice: identical
-    assert ig.main(["audit", "--seeds", seeds, "--qa", qa_dir, "--compare-qa", qa_dir, "--out", str(out),
+    assert ig.main(["audit", "--bootstrap", "0", "--seeds", seeds, "--qa", qa_dir, "--compare-qa", qa_dir, "--out", str(out),
                     "--permutations", "5", "--repeats", "2"]) == 0
     c = json.loads((out / "isg_audit.json").read_text())["compare"]
     assert c["shared"] == c["same_answer"] == 240
@@ -642,7 +642,7 @@ def test_isg_audit_pools_the_manifests_next_to_the_questions(tmp_path):
                                            "max_prompt": 500, "max_context": 1000 + 100 * k} for s in seeds_done},
                        "where": {s: f"Ollama 1, m (d) on {gpu}" for s in seeds_done}}, f)
     out = tmp_path / "out"
-    assert ig.main(["audit", "--seeds", seeds, "--qa", qa_dir, "--out", str(out), "--permutations", "2",
+    assert ig.main(["audit", "--bootstrap", "0", "--seeds", seeds, "--qa", qa_dir, "--out", str(out), "--permutations", "2",
                     "--repeats", "2"]) == 0
     g = json.loads((out / "isg_audit.json").read_text())["generation_manifest"]
     assert g["n_done"] == 3 and len(g["files"]) == 2 and g["largest_context"] == 1200
@@ -764,9 +764,10 @@ def test_isg_audit_complete_prefix_is_fixed_by_seed_order(tmp_path):
         json.dump({"seconds": {str(s): 60.0 for s in built}, "failed": {"4": "ValueError: x"}, "model_calls": {}}, f)
     out = tmp_path / "out"
     with pytest.raises(SystemExit, match="needs the generation manifests"):
-        ig.main(["audit", "--seeds", seeds, "--qa", qa_dir, "--regeneration-manifest", str(tmp_path / "none"),
+        ig.main(["audit", "--bootstrap", "0", "--seeds", seeds, "--qa", qa_dir,
+                 "--regeneration-manifest", str(tmp_path / "none"),
                  "--complete-prefix", "--out", str(out)])
-    assert ig.main(["audit", "--seeds", seeds, "--qa", qa_dir, "--out", str(out), "--complete-prefix",
+    assert ig.main(["audit", "--bootstrap", "0", "--seeds", seeds, "--qa", qa_dir, "--out", str(out), "--complete-prefix",
                     "--permutations", "2", "--repeats", "2"]) == 0
     r = json.loads((out / "isg_audit.json").read_text())
     sm = r["sample"]
@@ -856,3 +857,34 @@ def test_isg_run_report_reads_outputs_and_points_at_lines(tmp_path):
     assert "lines 6-8 (failed)" in one and "prompt 320 + 400 tokens" in one
     hits = rep.report([str(tmp_path)], grep="FAILED")
     assert "shard-1.log:8`" in hits
+
+
+def test_isg_audit_intervals_resample_repositories(tmp_path):
+    ig = _tool("audit_isg")
+    qa_dir, seeds = make_isg(str(tmp_path), np.random.default_rng(11), n_fs=60)
+    out = tmp_path / "out"
+    assert ig.main(["audit", "--seeds", seeds, "--qa", qa_dir, "--out", str(out), "--permutations", "2",
+                    "--repeats", "6", "--bootstrap", "200"]) == 0
+    r = json.loads((out / "isg_audit.json").read_text())
+    iv = r["intervals"]
+    assert iv["n_clusters"] == 60 and iv["n_resamples"] == 200
+    for name, vals in iv["policies"].items():
+        for g in ("literal", "exact"):
+            v, est = vals[f"{g}:overall"], r["baselines"][name][g]["overall"]
+            assert v["lower"] <= est <= v["upper"] and v["upper"] - v["lower"] > 0.01
+    assert iv["unanswerable_share"]["lower"] <= r["regeneration"]["unanswerable_share"] <= iv["unanswerable_share"]["upper"]
+    md = (out / "isg_audit.md").read_text()
+    assert "## Uncertainty" in md and "resamples of whole repositories (60 repositories" in md
+
+
+def test_isg_crossfit_keeps_a_repository_on_one_side(tmp_path):
+    ig = _tool("audit_isg")
+    qa_dir, seeds = make_isg(str(tmp_path), np.random.default_rng(12), n_fs=20)
+    items, _ = ig.load_items(ig.read_seeds(seeds), qa_dir)
+    seen = []
+
+    def spy(train, test, cells):
+        seen.append(({ig.repository(i) for i in train}, {ig.repository(i) for i in test}))
+        return ig.policy_abstain(train, test, cells)
+    ig.crossfit(items + [dict(items[0], key=items[0]["key"] + "#1")], spy, repeats=5)
+    assert seen and all(not (a & b) for a, b in seen)

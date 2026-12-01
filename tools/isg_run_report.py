@@ -57,7 +57,8 @@ def find(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
             name = os.path.basename(p)
             if name not in manifests or size(p) > size(manifests[name]):
                 manifests[name] = p
-        logs += glob.glob(os.path.join(root, "**", "logs", "*.log"), recursive=True)
+        logs += [p for p in glob.glob(os.path.join(root, "**", "*.log"), recursive=True)
+                 if os.sep + "logs" + os.sep in p]  # also logs/earlier/session-k/ carried from earlier sessions
     return sorted(manifests.values()), sorted(set(logs))
 
 

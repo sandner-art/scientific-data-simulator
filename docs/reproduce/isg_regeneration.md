@@ -109,9 +109,26 @@ Import both notebooks into Kaggle (*File*, *Import Notebook*, from the GitHub li
 |---|---|---|---|
 | `kaggle/isg_prepare.ipynb`, `MODE = "prepare"` | CPU, Internet on | none | clones ISG and scidatasim at pinned commits; records the weights' revision and fetches the tokenizer; finds the newest vLLM release; checks on CPU that ISG imports, the tokenizer renders ISG's prompts and `seeds.txt` reads; writes `plan.json` |
 | `kaggle/isg_generate.ipynb` | GPU T4 x2, Internet on | the prepare output; from session 2 on, its own previous output | downloads the weights at the recorded revision to local disk; one vLLM server per T4, `PER_GPU` processes per server (16 shards), `--stop-after HOURS`, failed seeds retried with new sampling seeds up to `MAX_ATTEMPTS`; a progress line every 10 minutes; output `fs/` (repositories and manifests), `logs/` and the final summary `report.md` |
-| `kaggle/isg_prepare.ipynb`, `MODE = "finish"` | CPU | the generate output(s) | ISG's question generation, then `audit_isg.py audit --complete-prefix`; output `results/isg_audit.{md,json}` |
+| `kaggle/isg_prepare.ipynb`, `MODE = "finish"` (best in a copy, e.g. `isg_finish`) | CPU | the generate output; optionally an earlier finish output | ISG's question generation (hours; skipped when an attached earlier finish has questions for exactly these repositories), then `audit_isg.py audit --complete-prefix` with 95 % intervals over repositories, and `isg_run_report.py` over the generate output; output `results/isg_audit.{md,json}` and `results/run_report.md` |
 
 Keep all three private: the repositories and questions hold the answers.
+
+**Intervals.** Questions about one repository share its data and are not independent, so the audit's
+95 % intervals resample whole repositories (`scidatasim.diagnostics.cluster_bootstrap`, 2,000
+resamples by default) and refit every policy in each resample; the cross-fitting halves also split
+repositories, not items. The report lists the paper's models whose reported accuracy lies inside a
+policy's interval. At home, from the finish output's `isgdata`:
+
+```bat
+python tools\audit_isg.py audit --isg C:\opendata\isg --qa C:\opendata\isg_kaggle\qa --complete-prefix --out C:\opendata\isg_out_final
+```
+
+(the manifests are read from the `fs` folder next to `qa`; `--bootstrap 0` turns the intervals off).
+
+**Logs across sessions.** From this version on, each generate session copies the earlier sessions'
+logs into `logs/earlier/session-k/`, so the newest output alone gives `isg_run_report.py` the whole
+record. Outputs made before carry only their own session's logs; their manifests still hold every
+repository's totals and attempts.
 
 **The final summary and finding things in the logs.** `report.md` in the generate output holds the
 totals, the throughput, a row per repository (status, attempts, calls, tokens, hours, speed, with

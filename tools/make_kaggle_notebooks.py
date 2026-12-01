@@ -80,6 +80,8 @@ MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 MODEL_REVISION = ""       # empty: today's revision (recorded in plan.json)
 VLLM_VERSION = ""         # empty: the newest (recorded in plan.json); the GPU notebook installs it
 WEIGHTS_IN_OUTPUT = False # True: also keep the 8 GB of weights in this output (a fallback for the GPU notebook)
+REUSE_QUESTIONS = True    # finish: reuse an attached earlier finish's questions if they cover the same repositories
+BOOTSTRAP = 2000          # finish: resamples of repositories for the 95 % intervals
 ISG_PACKAGES = ["numpy==2.4.0", "pandas==2.3.3", "scipy==1.17.0", "transformers==4.57.3", "XlsxWriter==3.2.9",
                 "huggingface_hub<1.0"]
 TORCH_CPU = "torch==2.9.1"
@@ -135,10 +137,25 @@ if MODE == "finish":
     data = f"{OUT}/isgdata"
     n = gather(glob.glob("/kaggle/input/**/fs/*.json", recursive=True), f"{data}/fs")
     print(n, "repositories from the attached generation outputs")
-    sh(f"cd {code}/isg && {py} scripts/2_generate_questions.py --cache-dir {data} --n-seeded-samples 5 "
-       f"> {OUT}/questions.log 2>&1")
+    built = {os.path.basename(p) for p in glob.glob(f"{data}/fs/[0-9]*.json")}
+    reused = False
+    for qa in glob.glob("/kaggle/input/**/isgdata/qa", recursive=True):  # an earlier finish of the same repositories
+        if REUSE_QUESTIONS and {os.path.basename(p) for p in glob.glob(f"{qa}/[0-9]*.json")} == built:
+            shutil.copytree(qa, f"{data}/qa", dirs_exist_ok=True)
+            print("questions reused from", qa, "(they cover exactly these repositories)")
+            reused = True
+            break
+    if not reused:   # ISG's question generation: CPU, hours for a few hundred repositories
+        sh(f"cd {code}/isg && {py} scripts/2_generate_questions.py --cache-dir {data} --n-seeded-samples 5 "
+           f"> {OUT}/questions.log 2>&1")
+    # the audit, with 95 % intervals over repositories (--bootstrap, a few minutes)
     sh(f"{py} {code}/sds/tools/audit_isg.py audit --isg {code}/isg --qa {data}/qa --complete-prefix "
-       f"--out {OUT}/results")
+       f"--bootstrap {BOOTSTRAP} --out {OUT}/results")
+    # the generation record: every attached generate output (with earlier sessions' logs) in one report
+    sources = sorted({os.path.dirname(os.path.dirname(p))
+                      for p in glob.glob("/kaggle/input/**/fs/regeneration_manifest*.json", recursive=True)
+                      if "/isgdata/" not in p})
+    sh(f"{py} {code}/sds/tools/isg_run_report.py {' '.join(sources)} --out {OUT}/results/run_report.md")
     print(open(f"{OUT}/results/isg_audit.md").read())
 '''),
 ]
@@ -190,7 +207,20 @@ fs = f"{OUT}/fs"
 os.makedirs(f"{OUT}/logs", exist_ok=True)
 mine = {f"regeneration_manifest.shard-{i}-of-{N}.json" for i in range(1, N + 1)}
 done = gather([p for p in glob.glob("/kaggle/input/**/fs/*.json", recursive=True)], fs, lambda name: name in mine)
-json.dump({"shards": N, "engine": ENGINE, "plan": plan}, open(f"{OUT}/run.json", "w"), indent=1)
+session = 1                              # earlier sessions' logs travel with the output, so one report covers all
+for path in glob.glob("/kaggle/input/**/run.json", recursive=True):
+    earlier = json.load(open(path)).get("session", 1)
+    session = max(session, earlier + 1)
+    logs_in = os.path.join(os.path.dirname(path), "logs")
+    for log in glob.glob(f"{logs_in}/**/*.log", recursive=True):
+        rel = os.path.relpath(log, logs_in)
+        if not rel.startswith("earlier"):
+            rel = os.path.join("earlier", f"session-{earlier}", rel)
+        dest = os.path.join(f"{OUT}/logs", rel)
+        if not os.path.exists(dest):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy(log, dest)
+json.dump({"shards": N, "engine": ENGINE, "plan": plan, "session": session}, open(f"{OUT}/run.json", "w"), indent=1)
 print(f"{done} of {plan['repositories']} repositories already built; {N} shards")
 shutil.copytree(f"{prep}/code", "/tmp/code", dirs_exist_ok=True)   # ISG may write next to its code
 py = isg_venv(plan["isg_packages"], plan["torch_cpu"])

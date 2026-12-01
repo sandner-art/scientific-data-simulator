@@ -1,8 +1,8 @@
 # scidatasim/diagnostics/stats.py
-"""Small resampling tests shared by the diagnostics (NumPy only)."""
+"""Small resampling tests and intervals shared by the diagnostics (NumPy only)."""
 from __future__ import annotations
 
-from typing import Any, Dict, Hashable, Optional, Sequence
+from typing import Any, Callable, Dict, Hashable, List, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -75,3 +75,57 @@ def binomial_p_greater(successes: int, n: int, p0: float) -> float:
         return 1.0
     p0 = min(max(p0, 0.0), 1.0)
     return float(binom.sf(successes - 1, n, p0))
+
+
+def cluster_bootstrap(statistic: Callable[[np.ndarray], Any], clusters: Sequence[Hashable],
+                      n_resamples: int = 2000, seed: Optional[int] = 0, confidence: float = 0.95
+                      ) -> Dict[str, Any]:
+    """A percentile bootstrap interval that resamples whole clusters.
+
+    Items that share a source are not independent: questions about one data repository, episodes
+    of one run, tasks from one generator seed. Resampling items one by one then gives intervals
+    that are too narrow; resampling clusters (with replacement, keeping each cluster's items
+    together) keeps them honest (Davison and Hinkley 1997, section 3.8; Field and Welsh 2007).
+
+    ``statistic`` gets an array of item indices (repeats allowed: a cluster drawn twice appears
+    twice) and returns a number, or a mapping of names to numbers (``None`` or NaN where it is
+    undefined in a resample, such as a category with no item). ``clusters`` labels each item. A
+    statistic that fits something - a baseline learned on the sample - should refit inside, so the
+    interval includes the fitting's own variation.
+
+    Returns, per number: ``estimate`` (on all items), ``lower``, ``upper``, ``se`` (the standard
+    deviation of the resampled values) and ``valid`` (resamples where it was defined); plus
+    ``n_items``, ``n_clusters``, ``n_resamples``, ``confidence`` and ``method``. For a mapping the
+    per-number entries are under ``values``.
+    """
+    labels = list(clusters)
+    if not labels:
+        raise ValueError("no items")
+    order: Dict[Hashable, List[int]] = {}
+    for i, c in enumerate(labels):
+        order.setdefault(c, []).append(i)
+    groups = [np.asarray(v, dtype=int) for v in order.values()]
+    rng = np.random.default_rng(seed)
+    full = statistic(np.arange(len(labels)))
+    names = list(full) if isinstance(full, Mapping) else [None]
+    draws: Dict[Any, List[float]] = {k: [] for k in names}
+    for _ in range(int(n_resamples)):
+        pick = rng.integers(0, len(groups), size=len(groups))
+        value = statistic(np.concatenate([groups[j] for j in pick]))
+        for k in names:
+            v = value.get(k) if k is not None else value
+            draws[k].append(float(v) if v is not None else float("nan"))
+    alpha = (1 - confidence) / 2
+
+    def summary(k):
+        est = full.get(k) if k is not None else full
+        d = np.asarray(draws[k], dtype=float)
+        d = d[np.isfinite(d)]
+        lo, hi = (np.quantile(d, [alpha, 1 - alpha]) if d.size else (float("nan"), float("nan")))
+        return {"estimate": None if est is None else float(est), "lower": float(lo), "upper": float(hi),
+                "se": float(d.std(ddof=1)) if d.size > 1 else float("nan"), "valid": int(d.size)}
+    meta = {"n_items": len(labels), "n_clusters": len(groups), "n_resamples": int(n_resamples),
+            "confidence": confidence, "method": "percentile bootstrap over clusters"}
+    if names == [None]:
+        return {**summary(None), **meta}
+    return {"values": {k: summary(k) for k in names}, **meta}

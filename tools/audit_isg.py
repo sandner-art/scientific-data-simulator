@@ -326,18 +326,29 @@ def _cell(it: Dict[str, Any]) -> Tuple:
     return (it["type"], it["n_conditions"], it["statistic"], it["sig_figs"] is not None)
 
 
+def repository(item: Dict[str, Any]) -> str:
+    return item["key"].split(".", 1)[0]
+
+
 def crossfit(items, policy, repeats: int = 20, seed: int = 0, cells: Optional[Dict[str, Tuple]] = None
              ) -> Dict[str, Any]:
     """Per item, the share of draws in which the policy's answer was right (both graders), and the
-    pooled abstention counts."""
+    pooled abstention counts. The halves split repositories, not items: a repository's questions
+    are learned from or answered together (and a repository drawn twice by the bootstrap cannot
+    sit on both sides)."""
     rng = np.random.default_rng(seed)
     cells = cells or {i["key"]: _cell(i) for i in items}
     hits = {g: Counter() for g in GRADERS}
     scored, tp, fp, fn = Counter(), 0, 0, 0
-    n = len(items)
+    members: Dict[str, List[int]] = {}
+    for k, i in enumerate(items):
+        members.setdefault(repository(i), []).append(k)
+    groups = list(members.values())
     for _ in range(repeats):
-        perm = rng.permutation(n)
-        halves = (perm[: n // 2], perm[n // 2:])
+        order = rng.permutation(len(groups))
+        cut = len(groups) // 2
+        halves = tuple(np.array([k for g in part for k in groups[g]], dtype=int)
+                       for part in (order[:cut], order[cut:]))
         for a, b in (halves, halves[::-1]):
             train, test = [items[k] for k in a], [items[k] for k in b]
             resp, pred = policy(train, test, cells)
@@ -362,6 +373,45 @@ def accuracy(items, per_item: Dict[str, float]) -> Dict[str, Any]:
                       for t in TYPES if any(i["type"] == t for i in keys)}
     out["by_category"] = {c: float(np.mean([per_item[i["key"]] for i in keys if TABLE7[i["type"]][0] == c]))
                           for c in CATEGORIES if any(TABLE7[i["type"]][0] == c for i in keys)}
+    return out
+
+
+def bootstrap_intervals(items: Sequence[Dict[str, Any]], n_resamples: int = 2000, repeats: int = 2, seed: int = 7,
+                        confidence: float = 0.95) -> Dict[str, Any]:
+    """95 % intervals that resample whole repositories (questions about one repository are not
+    independent), refitting every policy on each resample so the interval includes what the policy
+    learns. Accuracy overall and per category under both graders, abstention precision and recall,
+    and the unanswerable share."""
+    from scidatasim.diagnostics.stats import cluster_bootstrap
+    clusters = [repository(i) for i in items]
+    counter = {"n": 0}
+
+    def sample(idx):  # a repository drawn twice gives its items twice, under distinct keys
+        return [dict(items[k], key=f"{items[k]['key']}#{j}") for j, k in enumerate(idx)]
+
+    def policy_stat(policy):
+        def stat(idx):
+            counter["n"] += 1
+            sub = sample(idx)
+            res = crossfit(sub, policy, repeats=repeats, seed=seed + counter["n"])
+            out: Dict[str, Optional[float]] = {"precision": res["precision"], "recall": res["recall"]}
+            for g in GRADERS:
+                acc = accuracy(sub, res["per_item"][g])
+                out[f"{g}:overall"] = acc["overall"]
+                for c in CATEGORIES:
+                    out[f"{g}:{c}"] = acc["by_category"].get(c)
+            return out
+        return stat
+    out: Dict[str, Any] = {"policies": {}}
+    for name, policy in POLICIES.items():
+        r = cluster_bootstrap(policy_stat(policy), clusters, n_resamples, seed=seed, confidence=confidence)
+        out["policies"][name] = r["values"]
+        meta = {k: v for k, v in r.items() if k != "values"}
+    un = np.array([not i["has_answer"] for i in items], dtype=float)
+    out["unanswerable_share"] = cluster_bootstrap(lambda idx: un[idx].mean(), clusters, n_resamples, seed=seed,
+                                                  confidence=confidence)
+    out.update(meta, repeats_per_resample=repeats,
+               method="percentile bootstrap over repositories, policies refitted in every resample")
     return out
 
 
@@ -481,6 +531,8 @@ def run_audit(args) -> Dict[str, Any]:
         res = crossfit(items, policy, repeats=args.repeats)
         report["baselines"][name] = {g: accuracy(items, res["per_item"][g]) for g in GRADERS}
         report["abstention"][name] = {"precision": res["precision"], "recall": res["recall"]}
+    if getattr(args, "bootstrap", 0):
+        report["intervals"] = bootstrap_intervals(items, args.bootstrap, repeats=args.bootstrap_repeats)
     text = report["baselines"]["question text"]
     p = permutation_p(items, {g: text[g]["overall"] for g in GRADERS}, n=args.permutations)
     for g in GRADERS:
@@ -596,6 +648,47 @@ def _pct(v) -> str:
     return "-" if v is None else f"{100 * v:.1f}"
 
 
+def _ci(v: Optional[Dict[str, Any]]) -> str:
+    if not v or v.get("lower") is None or not np.isfinite(v["lower"]):
+        return "-"
+    return f"[{100 * v['lower']:.1f}, {100 * v['upper']:.1f}]"
+
+
+def uncertainty_markdown(r: Dict[str, Any]) -> List[str]:
+    iv, b = r["intervals"], r["baselines"]
+    pct = round(100 * iv["confidence"])
+    L = ["## Uncertainty", "",
+         f"{pct} % intervals from {iv['n_resamples']} resamples of whole repositories ({iv['n_clusters']} repositories, "
+         f"{iv['n_items']} items; questions about one repository are not independent), every policy refitted in each "
+         f"resample ({iv['repeats_per_resample']} cross-fitting draws). Paper models are listed where their reported "
+         "accuracy lies inside a policy's interval: there the benchmark does not separate the model from a policy "
+         "that opens no file. The models were scored on the authors' items, these policies on regenerated ones.", "",
+         "| Policy | Literal rules | Exact match | Paper models inside (literal) | Paper models inside (exact) |",
+         "|---|---|---|---|---|"]
+    for name, vals in iv["policies"].items():
+        cells = []
+        inside = []
+        for g in GRADERS:
+            v = vals[f"{g}:overall"]
+            cells.append(f"{_pct(b[name][g]['overall'])} {_ci(v)}")
+            inside.append(", ".join(m for m, x in TABLE1.items() if 100 * v["lower"] <= x <= 100 * v["upper"]) or "none")
+        L.append(f"| {name} | {cells[0]} | {cells[1]} | {inside[0]} | {inside[1]} |")
+    L += ["", "By category (exact match, interval in brackets):", "",
+          "| Category | " + " | ".join(iv["policies"]) + " | models (Figure 2) |",
+          "|---|" + "---|" * len(iv["policies"]) + "---|"]
+    for c in CATEGORIES:
+        L.append(f"| {c} | " + " | ".join(f"{_pct(b[n]['exact']['by_category'].get(c))} {_ci(v.get(f'exact:{c}'))}"
+                                          for n, v in iv["policies"].items())
+                 + f" | {min(FIG2[c].values()):.1f}-{max(FIG2[c].values()):.1f} |")
+    q = iv["policies"]["question text"]
+    a = r["abstention"]["question text"]
+    u = iv["unanswerable_share"]
+    L += ["", f"Detecting unanswerable questions from the text: precision {_pct(a['precision'])} % {_ci(q['precision'])}, "
+          f"recall {_pct(a['recall'])} % {_ci(q['recall'])}. Unanswerable share {_pct(u['estimate'])} % {_ci(u)} "
+          "(paper 27.8 %).", ""]
+    return L
+
+
 def markdown(r: Dict[str, Any]) -> str:
     L = ["# InfiniteScienceGym audited with scidatasim's blind baselines", "",
          f"Generated {r['generated']} by `tools/audit_isg.py`. Code: {r['isg'].get('commit') or 'not given'}"
@@ -641,7 +734,8 @@ def markdown(r: Dict[str, Any]) -> str:
     b = r.get("baselines")
     if b:
         L += ["## Blind baselines", "",
-              "No file is opened. Each policy learns on a random half of the sample and answers the other half "
+              "No file is opened. Each policy learns on a random half of the repositories and answers the questions "
+              "of the other half "
               f"({r['repeats']} draws). Accuracy (%) under the paper's rules applied literally and under exact "
               "matching; models from Table 1 (templated questions).", "",
               "| Policy | Literal rules | Exact match |", "|---|---:|---:|"]
@@ -668,6 +762,8 @@ def markdown(r: Dict[str, Any]) -> str:
         a = r["abstention"]["question text"]
         L += ["", f"Detecting unanswerable questions from the question text alone: precision {_pct(a['precision'])} %, "
               f"recall {_pct(a['recall'])} % (paper, Figure 4: the best models at or below 83 % on both).", ""]
+        if r.get("intervals"):
+            L += uncertainty_markdown(r)
         h = r["grader_hazards"]
         L += ["## Grading rules", "",
               f"Under Appendix J's rules applied literally, {h['n']} right answers would be marked wrong: "
@@ -1097,6 +1193,10 @@ def main(argv=None) -> int:
                    help="analyse only the items of the longest run of seeds (ascending) that were all attempted: "
                         "a time-limited generation then gives a sample fixed by seed order, not by speed")
     a.add_argument("--permutations", type=int, default=200)
+    a.add_argument("--bootstrap", type=int, default=2000,
+                   help="resamples for 95 %% intervals over repositories (0: none)")
+    a.add_argument("--bootstrap-repeats", type=int, default=2,
+                   help="cross-fitting draws inside each resample")
     a.add_argument("--repeats", type=int, default=20, help="random halves for the blind policies")
     a.add_argument("--out", default=os.path.join("experiments_output", "isg"))
     gsub = sub.add_parser("generate", help="regenerate the repositories the 500 items use (GPU)")

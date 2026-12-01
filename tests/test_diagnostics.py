@@ -377,3 +377,21 @@ def test_constant_baseline_finds_a_tolerance_floor():
     spread = [dict(t, answer=float(v), tolerance=0.05 * float(v))
               for t, v in zip(tasks, np.geomspace(1, 1000, len(tasks)))]
     assert blind_baseline(spread)["extrapolation"]["constant_accuracy"] < 0.1
+
+
+def test_cluster_bootstrap_covers_and_widens_for_correlated_items():
+    import numpy as np
+    from scidatasim.diagnostics import cluster_bootstrap
+    rng = np.random.default_rng(5)
+    clusters = np.repeat(np.arange(40), 6)
+    hits, widths = 0, []
+    for _ in range(120):  # each cluster has its own rate around 0.5: items within a cluster correlate
+        x = (rng.uniform(size=240) < rng.uniform(0.1, 0.9, 40)[clusters]).astype(float)
+        r = cluster_bootstrap(lambda idx: x[idx].mean(), clusters, 400, seed=int(rng.integers(1 << 30)))
+        hits += r["lower"] <= 0.5 <= r["upper"]
+        widths.append(r["upper"] - r["lower"])
+        naive = cluster_bootstrap(lambda idx: x[idx].mean(), np.arange(240), 400, seed=1)
+    assert 0.85 <= hits / 120 <= 0.99  # about 95 % coverage
+    assert np.mean(widths) > 1.3 * (naive["upper"] - naive["lower"])
+    m = cluster_bootstrap(lambda idx: {"mean": x[idx].mean(), "none": None}, clusters, 50)
+    assert m["n_clusters"] == 40 and m["values"]["mean"]["valid"] == 50 and m["values"]["none"]["valid"] == 0
