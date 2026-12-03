@@ -34,10 +34,23 @@ The fetch and analysis were written after the record (commit "Gaia DR4: fetch an
 
 The analysis code is frozen with the tag `gaia-dr4-analysis` before 2 December 2026, 12:00 CET; any later change gets an entry here.
 
+## Changes on release day
+
+| # | Date | What | Change | Reason | Effect |
+|---|---|---|---|---|---|
+| D3 | 2026-12-03 | `tools/gaia_dr4_fetch.py --data-structure` | Run with `DATAMODEL_GAIA` instead of the default `RAW`. The option was in the frozen code; no code changed | The archive refuses `RAW` for DR4: "The 'RAW' data structure has been deprecated - use 'DATAMODEL_GAIA' instead" (HTTP 500) | No effect on method, selection or predictions. See the probe below. Recorded before any hypothesis result was computed |
+
+Probe (`gaia_dr4_fetch.py --probe --data-structure DATAMODEL_GAIA`, 3 December 2026), two named sources, 218 transits, 1,838 CCDs used by AGIS in AL, none dropped as gross:
+
+* The archive returned plain CSV (`EPOCH_ASTROMETRY_DATAMODEL_GAIA_0.csv`, array cells as bracketed lists), not ECSV, although `--format ecsv` was asked. The frozen reader `epochs.read_epoch_astrometry` parses it unchanged.
+* Every column the reader needs is present under its registered name.
+* The file states no units, so they were checked by value range: `obs_time_tcb` about 2.55e17 (ns since 2010.0 TCB, early 2018), `obs_time_bary_corr` about −3.0e11 (ns, −303 s), `scan_pos_angle` about −130 (degrees), `centroid_pos_al` about 10–11 (mas, consistent with the source's proper motion), `centroid_pos_error_al` 0.12–0.25 (mas), `agis_source_excess_noise` 1.13 (mas). All as the reader assumes.
+* No fit or detection was run on the probe sources; both have DR3 orbits and belong to H5.
+
 ## To check on release day (2 December 2026)
 
 | Item | Registered assumption | Outcome |
 |---|---|---|
-| DataLink `data_structure` and format | `RAW`, `ecsv`; read by `epochs.read_epoch_astrometry` | (fill in after `gaia_dr4_fetch.py --probe`) |
-| Table and column names | Draft data model, issue D | (fill in: any renaming) |
+| DataLink `data_structure` and format | `RAW`, `ecsv`; read by `epochs.read_epoch_astrometry` | `DATAMODEL_GAIA` (D3); plain CSV delivered, read unchanged |
+| Table and column names | Draft data model, issue D | No renaming; units as assumed, checked by value range (D3) |
 | Percentile thresholds per G bin | Resolved by the registered ADQL | (fill in: values from `manifest.json`) |
