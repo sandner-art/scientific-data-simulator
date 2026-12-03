@@ -36,7 +36,16 @@ CHOICES = {
     "dr3_match": "gaiadr4.dr3_neighbourhood: for each DR3 source the DR4 source with the smallest angular_distance, "
                  "|magnitude_difference| < 0.5",
     "h5_final_period": "fit.detect's period_best (the Keplerian period when detected, else the periodogram peak)",
+    "d4_table": "deviation D4: scan_direction_strength_k1, _k2 and duplicated_source are read from "
+                "gaiadr4.all_source_astrometry (joined on source_id), where DR4 has them; the registered ADQL "
+                "named gaiadr4.gaia_source, which has no such columns. Selection rules unchanged",
+    "d5_dr3_column": "deviation D5: DR3 nss_two_body_orbit's solution type is the column nss_solution_type",
 }
+
+#: Deviation D4: the columns the registered ADQL took from ``gaia_source`` that DR4 keeps in
+#: ``all_source_astrometry`` (as the draft data model the record cites already had them).
+D4_COLUMNS = ("scan_direction_strength_k1", "scan_direction_strength_k2", "duplicated_source")
+D4_JOIN = f"JOIN {DR4}.all_source_astrometry AS a ON a.source_id = g.source_id"
 
 
 # ---------------------------------------------------------------------------- the record
@@ -60,13 +69,32 @@ def hypothesis(record: Dict[str, Any], hid: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------- queries
+def d4_adql(adql: str) -> str:
+    """Deviation D4 applied to a registered selection query: the three columns come from
+    ``all_source_astrometry`` (alias ``a``, joined on ``source_id``) instead of ``gaia_source``.
+    Nothing else in the query changes; a query without them is returned unchanged."""
+    if not any(f"g.{c}" in adql for c in D4_COLUMNS):
+        return adql
+    flags = f"JOIN {DR4}.all_source_flags AS f ON f.source_id = g.source_id"
+    if flags not in adql:
+        raise ValueError("D4: the registered query no longer has the all_source_flags join")
+    for c in D4_COLUMNS:
+        adql = adql.replace(f"g.{c}", f"a.{c}")
+    return adql.replace(flags, flags + "\n" + D4_JOIN, 1)
+
+
 def percentile_query(record, g_lo: float, g_hi: float) -> str:
-    return record["selection"]["controls"]["percentile_adql"].format(g_lo=g_lo, g_hi=g_hi)
+    """The registered percentile query with D4, and ``g.source_id`` added so that the fetch can check
+    that the join gives one row per source."""
+    q = d4_adql(record["selection"]["controls"]["percentile_adql"].format(g_lo=g_lo, g_hi=g_hi))
+    return q.replace("SELECT ", "SELECT g.source_id, ", 1)
 
 
 def resolve_percentiles(table: pd.DataFrame) -> Dict[str, float]:
     """The bin's thresholds: 25th percentile of matched transits, 75th of scan-direction strengths."""
     t = table.rename(columns=str.lower)
+    if "source_id" in t and t["source_id"].duplicated().any():
+        raise ValueError("percentile query: a source appears twice (all_source_astrometry join, D4)")
     return {"matched_transits_p25": float(np.nanpercentile(t["astrometric_matched_transits"], 25)),
             "k1_p75": float(np.nanpercentile(t["scan_direction_strength_k1"], 75)),
             "k2_p75": float(np.nanpercentile(t["scan_direction_strength_k2"], 75)), "n": int(len(t))}
@@ -74,7 +102,7 @@ def resolve_percentiles(table: pd.DataFrame) -> Dict[str, float]:
 
 def control_query(record, g_lo: float, g_hi: float, percentiles: Dict[str, float], n: Optional[int] = None) -> str:
     size = n if n is not None else int(record["selection"]["controls"]["size"].split()[0])
-    return record["selection"]["controls"]["adql"].format(
+    return d4_adql(record["selection"]["controls"]["adql"]).format(
         n=size, g_lo=g_lo, g_hi=g_hi, matched_transits_p25=int(np.floor(percentiles["matched_transits_p25"])),
         k1_p75=repr(percentiles["k1_p75"]), k2_p75=repr(percentiles["k2_p75"]))
 
@@ -82,13 +110,13 @@ def control_query(record, g_lo: float, g_hi: float, percentiles: Dict[str, float
 def dr3_companion_query() -> str:
     """DR3 astrometric orbits with significance > 20 and period < 1500 d that have DR4 epoch
     astrometry, with their DR4 neighbours (all candidates; :func:`best_match` picks one)."""
-    return f"""SELECT o.source_id AS dr3_source_id, o.solution_type, o.period, o.period_error, o.eccentricity,
+    return f"""SELECT o.source_id AS dr3_source_id, o.nss_solution_type AS solution_type, o.period, o.period_error, o.eccentricity,
        o.t_periastron, o.a_thiele_innes, o.b_thiele_innes, o.f_thiele_innes, o.g_thiele_innes,
        o.significance, n.source_id AS source_id, n.angular_distance, n.magnitude_difference
 FROM {DR3}.nss_two_body_orbit AS o
 JOIN {DR4}.dr3_neighbourhood AS n ON n.dr3_source_id = o.source_id
 JOIN {DR4}.all_source_flags AS f ON f.source_id = n.source_id
-WHERE o.solution_type IN ('Orbital', 'AstroSpectroSB1') AND o.significance > 20 AND o.period < 1500
+WHERE o.nss_solution_type IN ('Orbital', 'AstroSpectroSB1') AND o.significance > 20 AND o.period < 1500
   AND f.has_epoch_astrometry = 'true'"""
 
 
@@ -185,6 +213,8 @@ class Fetch:
             pct = resolve_percentiles(self._query(f"percentiles_G{tag}", percentile_query(self.record, g_lo, g_hi)))
             self.manifest["steps"].setdefault("thresholds", {})[tag] = pct
             controls = self._query(f"controls_G{tag}", control_query(self.record, g_lo, g_hi, pct, self.per_bin))
+            if controls["source_id"].duplicated().any():
+                raise ValueError(f"controls_G{tag}: a source appears twice (all_source_astrometry join, D4)")
             frames.append(controls.assign(sample="control", g_bin=tag))
         comp = best_match(self._query("dr3_companions", dr3_companion_query()))
         named = best_match(self._query("named", named_query(list(KNOWN_BLACK_HOLES.values()))))
