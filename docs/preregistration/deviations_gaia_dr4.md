@@ -47,10 +47,20 @@ Probe (`gaia_dr4_fetch.py --probe --data-structure DATAMODEL_GAIA`, 3 December 2
 * The file states no units, so they were checked by value range: `obs_time_tcb` about 2.55e17 (ns since 2010.0 TCB, early 2018), `obs_time_bary_corr` about −3.0e11 (ns, −303 s), `scan_pos_angle` about −130 (degrees), `centroid_pos_al` about 10–11 (mas, consistent with the source's proper motion), `centroid_pos_error_al` 0.12–0.25 (mas), `agis_source_excess_noise` 1.13 (mas). All as the reader assumes.
 * No fit or detection was run on the probe sources; both have DR3 orbits and belong to H5.
 
+| # | Date | What | Change | Reason | Effect |
+|---|---|---|---|---|---|
+| D4 | 2026-12-03 | Selection ADQL (`selection.controls.adql`, `percentile_adql`), applied by `dr4.d4_adql` | `scan_direction_strength_k1`, `_k2` and `duplicated_source` are read from `gaiadr4.all_source_astrometry`, joined on `source_id`, instead of `gaiadr4.gaia_source`. The percentile query also returns `g.source_id`, and the fetch stops if the join repeats a source | The archive rejects the registered queries: "Unknown column g.scan_direction_strength_k1" (and `_k2`); `duplicated_source` is not in DR4's `gaia_source` either. The error is in the record: the draft data model it cites already listed these columns under `all_source_astrometry`; the queries followed DR3, where they were in `gaia_source` | The selection rules of the record (scan-direction strength at or below the bin's 75th percentile, `duplicated_source` false) are applied as written, to the same columns. The registered text cannot run in DR4, so there is no result "under the registered version" to report. A test checks that the corrected queries differ from the registered ones only by the join and the table alias. Found before any selection query had returned rows |
+| D5 | 2026-12-03 | `dr4.dr3_companion_query` (written after the record) | `o.nss_solution_type` instead of `o.solution_type` | DR3's `nss_two_body_orbit` names the column `nss_solution_type` (archive schema check) | No effect: the record's rule (Orbital and AstroSpectroSB1 solutions, significance > 20, period < 1500 d) is applied as written |
+| D6 | 2026-12-03 | Record items the frozen fetch does not implement | None; listed here so that they are not mistaken for silent omissions | The record's known companions include "planets and brown dwarfs from the NASA Exoplanet Archive with a predicted a0 > 0.1 mas", and `selection.population` asks for aggregate counts of DR4 orbits by period and G bin. The fetch written on 19 November selects neither | No hypothesis uses them: H5 uses the DR3 orbits only, and E1–E4 use controls, DR3 companions and the uploaded sample. They can be added later as exploratory work and will be reported as such |
+
+D4 and D5 change `scidatasim/experiments/astrometry/dr4.py` and its test only. They are made on top of the frozen tag `gaia-dr4-analysis` and tagged `gaia-dr4-analysis-d4`; the fetch and analysis are run from that tag. The same commit is on main.
+
+Note on the percentile sample (not a deviation). In DR4, `random_index` is a permutation over all of `gaia_source`, so the registered `random_index < 2000000` keeps about 0.1 % of each G bin, not "2,000,000 per bin" as the record's prose says. The ADQL is what was registered and is run as written; `manifest.json` records the number of sources behind each bin's percentiles (`thresholds.<bin>.n`).
+
 ## To check on release day (2 December 2026)
 
 | Item | Registered assumption | Outcome |
 |---|---|---|
 | DataLink `data_structure` and format | `RAW`, `ecsv`; read by `epochs.read_epoch_astrometry` | `DATAMODEL_GAIA` (D3); plain CSV delivered, read unchanged |
-| Table and column names | Draft data model, issue D | No renaming; units as assumed, checked by value range (D3) |
+| Table and column names | Draft data model, issue D | Epoch astrometry: no renaming; units as assumed, checked by value range (D3). Catalogue: three columns in another table (D4), one DR3 column name (D5) |
 | Percentile thresholds per G bin | Resolved by the registered ADQL | (fill in: values from `manifest.json`) |
