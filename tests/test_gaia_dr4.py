@@ -81,6 +81,9 @@ class FakeArchive:
             k1 = float(re.search(r"scan_direction_strength_k1 <= ([\d.e-]+)", query).group(1))
             k2 = float(re.search(r"scan_direction_strength_k2 <= ([\d.e-]+)", query).group(1))
             ok = sel[(sel["matched"] >= p25) & (sel["k1"] <= k1) & (sel["k2"] <= k2)].sort_values("random_index")
+            window = re.search(r"g.random_index < (\d+)\nORDER BY", query)
+            if window:
+                ok = ok[ok["random_index"] < int(window.group(1))]
             return self.Job(ok.head(n).rename(columns={"g": "phot_g_mean_mag"}))
         if "nss_two_body_orbit AS o\nJOIN" in query:
             return self.Job(pd.DataFrame(self.companions))
@@ -192,3 +195,27 @@ def test_h2_fallback_and_h4(tmp_path):
         [{"noncentrality": 30.0, "detected": False, "detected_agis": True}]
     h4 = dr4_analysis.h4_agis(rows)
     assert h4["measurement_only"] == 8 and h4["agis_only"] == 1 and h4["passed"]
+
+
+def test_d7_windows_give_the_registered_rows(tmp_path, monkeypatch):
+    record = dr4.load_record(RECORD)
+    q = dr4.control_query(record, 8.0, 10.0, {"matched_transits_p25": 41.0, "k1_p75": 0.2, "k2_p75": 0.3}, 5)
+    w = dr4.windowed(q, 1000)
+    assert w.replace("\n  AND g.random_index < 1000", "") == q and dr4.windowed(q, None) == q
+    with pytest.raises(ValueError):
+        dr4.windowed("SELECT 1", 10)
+    archive = FakeArchive(per_bin=20)
+    plain = str(tmp_path / "plain")
+    monkeypatch.setattr(dr4, "CONTROL_WINDOWS", (None,))
+    dr4.Fetch(archive, record, plain, per_bin=5, log=lambda *a: None).select()
+    small = str(tmp_path / "small")  # windows too small at first: the fetch widens them
+    monkeypatch.setattr(dr4, "CONTROL_WINDOWS", (1000, 300_000, None))
+    fetch = dr4.Fetch(archive, record, small, per_bin=5, log=lambda *a: None)
+    fetch.select()
+    for g in ("8-10", "10-12", "12-14", "14-16", "16-17"):
+        a = pd.read_csv(os.path.join(plain, f"controls_G{g}.csv"))
+        b = pd.read_csv(os.path.join(small, f"controls_G{g}.csv"))
+        assert a["source_id"].tolist() == b["source_id"].tolist() and len(a) == 5
+        tried = fetch.manifest["steps"][f"controls_G{g}"]["windows_tried"]
+        assert tried[0] == {"random_index_below": 1000, "rows": tried[0]["rows"]} and tried[-1]["rows"] == 5
+    assert any(len(fetch.manifest["steps"][f"controls_G{g}"]["windows_tried"]) > 1 for g in ("8-10", "10-12"))

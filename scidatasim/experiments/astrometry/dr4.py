@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
@@ -40,7 +41,13 @@ CHOICES = {
                 "gaiadr4.all_source_astrometry (joined on source_id), where DR4 has them; the registered ADQL "
                 "named gaiadr4.gaia_source, which has no such columns. Selection rules unchanged",
     "d5_dr3_column": "deviation D5: DR3 nss_two_body_orbit's solution type is the column nss_solution_type",
+    "d7_window": "deviation D7: each control query first runs with 'AND g.random_index < W' for W = 2e6, 2e7, "
+                 "2e8, 2e9, then without; the first W that returns the full TOP n is kept. That gives exactly "
+                 "the registered query's rows (see dr4.windowed)",
 }
+
+#: Deviation D7: random_index windows tried for each control query, smallest first (None: no window).
+CONTROL_WINDOWS = (2_000_000, 20_000_000, 200_000_000, 2_000_000_000, None)
 
 #: Deviation D4: the columns the registered ADQL took from ``gaia_source`` that DR4 keeps in
 #: ``all_source_astrometry`` (as the draft data model the record cites already had them).
@@ -105,6 +112,22 @@ def control_query(record, g_lo: float, g_hi: float, percentiles: Dict[str, float
     return d4_adql(record["selection"]["controls"]["adql"]).format(
         n=size, g_lo=g_lo, g_hi=g_hi, matched_transits_p25=int(np.floor(percentiles["matched_transits_p25"])),
         k1_p75=repr(percentiles["k1_p75"]), k2_p75=repr(percentiles["k2_p75"]))
+
+
+def windowed(query: str, below: Optional[int]) -> str:
+    """Deviation D7: the control query restricted to ``g.random_index < below``.
+
+    The registered query returns the first n sources by ``random_index`` (a permutation, so no
+    ties) among those that pass its cuts. Every passing source outside the window has a larger
+    ``random_index`` than every one inside it. So when the windowed query returns n rows, they are
+    exactly the registered query's n rows; when it returns fewer, a wider window is needed. The
+    window only lets the archive stop early instead of sorting a whole G bin."""
+    if below is None:
+        return query
+    order = "\nORDER BY g.random_index"
+    if query.count(order) != 1:
+        raise ValueError("D7: the control query no longer ends with ORDER BY g.random_index")
+    return query.replace(order, f"\n  AND g.random_index < {int(below)}{order}")
 
 
 def dr3_companion_query() -> str:
@@ -212,7 +235,7 @@ class Fetch:
             tag = f"{g_lo:g}-{g_hi:g}"
             pct = resolve_percentiles(self._query(f"percentiles_G{tag}", percentile_query(self.record, g_lo, g_hi)))
             self.manifest["steps"].setdefault("thresholds", {})[tag] = pct
-            controls = self._query(f"controls_G{tag}", control_query(self.record, g_lo, g_hi, pct, self.per_bin))
+            controls = self._controls(f"controls_G{tag}", control_query(self.record, g_lo, g_hi, pct, self.per_bin))
             if controls["source_id"].duplicated().any():
                 raise ValueError(f"controls_G{tag}: a source appears twice (all_source_astrometry join, D4)")
             frames.append(controls.assign(sample="control", g_bin=tag))
@@ -226,6 +249,30 @@ class Fetch:
         self.manifest["files"]["sample.csv"] = sha256_path(os.path.join(self.out, "sample.csv"))
         self._save()
         return sample
+
+    def _controls(self, name: str, query: str) -> pd.DataFrame:
+        """One G bin's controls through the D7 windows; the file and manifest step keep the query
+        that gave the rows, the registered form and every window tried. A bin fetched before D7
+        (one unwindowed query, as for G 8-10) is kept as it is: it has the same rows."""
+        path = os.path.join(self.out, f"{name}.csv")
+        if os.path.exists(path):
+            return pd.read_csv(path)
+        n = int(re.search(r"SELECT TOP (\d+) ", query).group(1))
+        tried = []
+        for below in CONTROL_WINDOWS:
+            q = windowed(query, below)
+            self.log(f"query {name}" + (f" (random_index < {below:,})" if below else " (no window)"))
+            table = _table(self.client.launch_job_async(q))
+            tried.append({"random_index_below": below, "rows": int(len(table))})
+            if len(table) >= n:
+                break
+        table.to_csv(path, index=False)
+        self.manifest["steps"][name] = {"query": q, "registered_form": query, "rows": int(len(table)),
+                                        "windows_tried": tried,
+                                        "retrieved_utc": pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")}
+        self.manifest["files"][f"{name}.csv"] = sha256_path(path)
+        self._save()
+        return table
 
     def auxiliary(self, sample: pd.DataFrame) -> None:
         ids = pd.DataFrame({"source_id": sorted(set(int(i) for i in sample["source_id"]))})
