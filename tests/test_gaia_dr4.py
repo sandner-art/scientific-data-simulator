@@ -71,7 +71,8 @@ class FakeArchive:
         if g:
             lo, hi = float(g.group(1)), float(g.group(2))
             sel = controls[(controls["g"] >= lo) & (controls["g"] < hi)]
-        if query.startswith("SELECT g.astrometric_matched_transits"):
+        assert "g.scan_direction" not in query and "g.duplicated" not in query and "o.solution_type" not in query
+        if query.startswith("SELECT g.source_id, g.astrometric_matched_transits"):
             return self.Job(sel.rename(columns={"matched": "astrometric_matched_transits",
                                                 "k1": "scan_direction_strength_k1", "k2": "scan_direction_strength_k2"}))
         if "TOP" in query:
@@ -113,6 +114,21 @@ def test_record_copy_verifies_and_queries_fill():
     assert record["provenance"]["git_commit"].startswith("b30a7e9")
     q = dr4.control_query(record, 8.0, 10.0, {"matched_transits_p25": 41.7, "k1_p75": 0.25, "k2_p75": 0.3})
     assert "TOP 600" in q and ">= 41" in q and "<= 0.25" in q and "{" not in q
+    # D4: the three columns come from all_source_astrometry; nothing else changes
+    assert "a.scan_direction_strength_k1 <= 0.25" in q and "a.duplicated_source = 'false'" in q
+    assert dr4.D4_JOIN in q and "g.scan_direction" not in q and "g.duplicated_source" not in q
+    assert q.replace(dr4.D4_JOIN + "\n", "").replace("a.", "g.") == \
+        record["selection"]["controls"]["adql"].format(
+            n=600, g_lo=8.0, g_hi=10.0, matched_transits_p25=41, k1_p75=repr(0.25), k2_p75=repr(0.3))
+    p = dr4.percentile_query(record, 8.0, 10.0)
+    assert p.startswith("SELECT g.source_id, g.astrometric_matched_transits, a.scan_direction_strength_k1")
+    assert dr4.D4_JOIN in p and "random_index < 2000000" in p
+    assert dr4.d4_adql("SELECT g.ruwe FROM x") == "SELECT g.ruwe FROM x"
+    assert "o.nss_solution_type IN ('Orbital', 'AstroSpectroSB1')" in dr4.dr3_companion_query()
+    with pytest.raises(ValueError):
+        dr4.resolve_percentiles(pd.DataFrame({"source_id": [1, 1], "astrometric_matched_transits": [5, 6],
+                                              "scan_direction_strength_k1": [0.1, 0.2],
+                                              "scan_direction_strength_k2": [0.1, 0.2]}))
     bad = dict(record, title="changed")
     path = os.path.join(ROOT, "tests", "_bad_record.json")
     try:
