@@ -41,6 +41,9 @@ CHOICES = {
                 "gaiadr4.all_source_astrometry (joined on source_id), where DR4 has them; the registered ADQL "
                 "named gaiadr4.gaia_source, which has no such columns. Selection rules unchanged",
     "d5_dr3_column": "deviation D5: DR3 nss_two_body_orbit's solution type is the column nss_solution_type",
+    "d8_auxiliary_csv": "deviation D8: the auxiliary DR4 tables are requested as CSV (astropy cannot parse "
+                        "the VOTable field original_solution_types, arraysize '50x'); a failed archive job "
+                        "reports the archive's error message",
     "d7_window": "deviation D7: each control query first runs with 'AND g.random_index < W' for W = 2e6, 2e7, "
                  "2e8, 2e9, then without; the first W that returns the full TOP n is kept. That gives exactly "
                  "the registered query's rows (see dr4.windowed)",
@@ -178,7 +181,18 @@ def dr3_orbit(row) -> Orbit:
 
 
 # ---------------------------------------------------------------------------- fetch
+def _finish(job):
+    """Wait for an archive job started in the background; on ``ERROR`` raise with the archive's
+    own message, which astroquery otherwise hides behind a bare HTTP 500 (D8)."""
+    if hasattr(job, "wait_for_job_end"):
+        _, phase = job.wait_for_job_end()
+        if phase == "ERROR":
+            raise RuntimeError(f"archive job {getattr(job, 'jobid', '?')} ended in ERROR: {job.get_error()}")
+    return job
+
+
 def _table(job_or_table) -> pd.DataFrame:
+    job_or_table = _finish(job_or_table)
     table = job_or_table.get_results() if hasattr(job_or_table, "get_results") else job_or_table
     if hasattr(table, "to_pandas"):
         table = table.to_pandas()
@@ -219,7 +233,9 @@ class Fetch:
         if os.path.exists(path):
             return pd.read_csv(path)
         self.log(f"query {name}")
-        kwargs = {"upload_resource": upload, "upload_table_name": "sample"} if upload else {}
+        kwargs = {"background": True}
+        if upload:  # D8: auxiliary tables as CSV; astropy cannot read some DR4 VOTable fields
+            kwargs.update(upload_resource=upload, upload_table_name="sample", output_format="csv")
         table = _table(self.client.launch_job_async(query, **kwargs))
         table.to_csv(path, index=False)
         self.manifest["steps"][name] = {"query": query, "rows": int(len(table)),
@@ -262,7 +278,7 @@ class Fetch:
         for below in CONTROL_WINDOWS:
             q = windowed(query, below)
             self.log(f"query {name}" + (f" (random_index < {below:,})" if below else " (no window)"))
-            table = _table(self.client.launch_job_async(q))
+            table = _table(self.client.launch_job_async(q, background=True))
             tried.append({"random_index_below": below, "rows": int(len(table))})
             if len(table) >= n:
                 break
