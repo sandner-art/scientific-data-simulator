@@ -23,7 +23,7 @@ class FakeArchive:
 
     def __init__(self, per_bin=3, n_companions=4, seed=0):
         rng = np.random.default_rng(seed)
-        self.epochs, self.rows, self.queries = {}, [], []
+        self.epochs, self.rows, self.queries, self.kwargs = {}, [], [], []
         sid = 1000
         for g_lo, g_hi in [(8, 10), (10, 12), (12, 14), (14, 16), (16, 17)]:
             for _ in range(per_bin + 2):  # two fail the sampling cut
@@ -63,8 +63,9 @@ class FakeArchive:
         def get_results(self):
             return self.frame
 
-    def launch_job_async(self, query, upload_resource=None, upload_table_name=None):
+    def launch_job_async(self, query, upload_resource=None, upload_table_name=None, **kwargs):
         self.queries.append(query)
+        self.kwargs.append(dict(kwargs, upload=upload_table_name))
         sky = pd.DataFrame(self.rows)
         controls = sky[sky["kind"] == "control"]
         g = re.search(r"phot_g_mean_mag >= ([\d.]+) AND g.phot_g_mean_mag < ([\d.]+)", query)
@@ -165,6 +166,9 @@ def test_fetch_and_analysis_on_a_simulated_archive(tmp_path):
     assert (sample["sample"] == "control").sum() == 15 and (sample["sample"] == "dr3_companion").sum() == 4
     assert set(sample.loc[sample["sample"] == "named", "name"]) == set(dr4.KNOWN_BLACK_HOLES)
     assert all(len(h) == 64 for h in manifest["files"].values())
+    # D8: every job runs in the background; the auxiliary uploads ask for CSV
+    assert all(k["background"] for k in archive.kwargs)
+    assert [k.get("output_format") for k in archive.kwargs if k["upload"]] == ["csv"] * 3
     n_queries = len(archive.queries)
     dr4.Fetch(archive, record, out, batch=7, per_bin=3, log=lambda *a: None).run()  # resumes: no new queries
     assert len(archive.queries) == n_queries
@@ -219,3 +223,17 @@ def test_d7_windows_give_the_registered_rows(tmp_path, monkeypatch):
         tried = fetch.manifest["steps"][f"controls_G{g}"]["windows_tried"]
         assert tried[0] == {"random_index_below": 1000, "rows": tried[0]["rows"]} and tried[-1]["rows"] == 5
     assert any(len(fetch.manifest["steps"][f"controls_G{g}"]["windows_tried"]) > 1 for g in ("8-10", "10-12"))
+
+
+def test_failed_archive_job_reports_the_archive_message():
+    class Job:
+        jobid = "j1"
+
+        def wait_for_job_end(self):
+            return None, "ERROR"
+
+        def get_error(self):
+            return "Query execution timeout"
+
+    with pytest.raises(RuntimeError, match="Query execution timeout"):
+        dr4._table(Job())
