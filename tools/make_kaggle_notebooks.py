@@ -1,4 +1,4 @@
-"""Writes kaggle/isg_prepare.ipynb and kaggle/isg_generate.ipynb: python tools/make_kaggle_notebooks.py kaggle"""
+"""Writes the notebooks in kaggle/ (InfiniteScienceGym regeneration, the model study): python tools/make_kaggle_notebooks.py kaggle"""
 import json
 import os
 import sys
@@ -336,8 +336,131 @@ print(text.split("## Repositories")[0])
 '''),
 ]
 
+STUDY = [
+("markdown", r'''
+# Real models on scidatasim's own law-discovery release (two T4 GPUs)
+
+Settings: Accelerator **GPU T4 x2**, *Internet* on. Keep the notebook and its output **private**:
+`study/` holds the release's answer key and its secret seeds (only `study/release/public` could be
+published).
+
+What it does (`tools/model_study.py`, `docs/reproduce/model_study.md` in scidatasim):
+
+1. Builds the release of example 13 once, with secret seeds and a fresh twin that is never published
+   (or takes `study/` from an attached earlier output of this notebook).
+2. Serves one model per T4 with vLLM and asks each the same questions under four conditions:
+   `blind` (the question alone), `data` (with the measurements), `twin` (the unpublished twin) and
+   `agent` (the interactive environment, 24 episodes with counterfactual laws).
+3. Writes `study/report.md` and `study/report.json`: accuracy per template with 95 % intervals over
+   runs, the data-minus-blind difference, the twin gap (null by construction) and the agent's
+   process flags.
+
+Run with *Save Version*, *Save & Run All (Commit)*. Every answer is on disk as soon as it arrives: if
+a session ends early, attach its output to the next session and run again; nothing is asked twice.
+`LIMIT = 20` makes a short trial (the first 20 questions, 2 episodes).
+'''),
+("code", r'''
+SDS_COMMIT = "main"      # scidatasim commit; pin it for the paper (the commit is recorded in the report)
+MODELS = ["Qwen/Qwen3-4B-Instruct-2507", "microsoft/Phi-4-mini-instruct"]   # one per T4
+REVISIONS = {}           # model -> Hugging Face commit; missing: today's (recorded in study/models/*/model.json)
+CONDITIONS = ["blind", "data", "twin", "agent"]
+EPISODES = 24            # agent episodes per model (seeds 1000 ... 1023, the same for every model)
+PER_GPU = 8              # processes per GPU (the server batches their calls); the shards: --shard i/PER_GPU
+NUM_CTX = 16384          # vLLM --max-model-len
+MAX_TOKENS = 2048        # per reply
+TEMPERATURE = 0.0
+LIMIT = 0                # e.g. 20: a short trial on the first questions
+OUT = "/kaggle/working"
+'''),
+("code", r'''
+import glob, json, os, re, shlex, shutil, subprocess, sys, time, urllib.request
+
+def sh(cmd, **kw):
+    print("$", cmd, flush=True)
+    subprocess.run(cmd, shell=True, check=True, **kw)
+
+sds = "/tmp/sds"
+if not os.path.exists(f"{sds}/.git"):
+    sh(f"git clone -q https://github.com/sandner-art/scientific-data-simulator {sds}")
+sh(f"git -C {sds} checkout -q {SDS_COMMIT}")
+commit = subprocess.run(["git", "-C", sds, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+sh(f"{sys.executable} -m pip install -q -e '{sds}[parquet]'")
+study = f"{OUT}/study"
+earlier = glob.glob("/kaggle/input/**/study/study.json", recursive=True)
+if earlier and not os.path.exists(f"{study}/study.json"):  # an earlier session: its release and answers
+    shutil.copytree(os.path.dirname(earlier[0]), study, dirs_exist_ok=True)
+    print("continuing from", os.path.dirname(earlier[0]))
+tool = f"{sds}/tools/model_study.py"
+if not os.path.exists(f"{study}/study.json"):
+    sh(f"{sys.executable} {tool} build --out {study}")
+print(open(f"{study}/study.json").read(), "\nscidatasim", commit)
+'''),
+("code", r'''
+from huggingface_hub import HfApi, snapshot_download
+if not os.path.exists("/tmp/vllm_venv/bin/vllm"):
+    sh(f"{sys.executable} -m pip install -q uv")
+    sh(f"{sys.executable} -m uv venv -q --python 3.12 /tmp/vllm_venv")
+    sh(f"{sys.executable} -m uv pip install -q --python /tmp/vllm_venv/bin/python vllm")
+vllm = subprocess.run(["/tmp/vllm_venv/bin/python", "-c", "import vllm; print(vllm.__version__)"],
+                      capture_output=True, text=True).stdout.strip()
+os.makedirs(f"{OUT}/logs", exist_ok=True)
+servers, urls = [], []
+for gpu, model in enumerate(MODELS[:2]):
+    REVISIONS[model] = REVISIONS.get(model) or HfApi().model_info(model).sha
+    path = f"/tmp/models/{model.replace('/', '__')}"
+    snapshot_download(model, revision=REVISIONS[model], local_dir=path)
+    log = f"{OUT}/logs/vllm-gpu{gpu}.log"
+    cmd = (f"/tmp/vllm_venv/bin/vllm serve {path} --served-model-name {model} --dtype half "
+           f"--max-model-len {NUM_CTX} --gpu-memory-utilization 0.90 --host 127.0.0.1 --port {8000 + gpu}")
+    servers.append(subprocess.Popen(shlex.split(cmd), env={**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)},
+                                    stdout=open(log, "w"), stderr=subprocess.STDOUT))
+    urls.append(f"http://127.0.0.1:{8000 + gpu}/v1")
+for url, server, gpu in zip(urls, servers, range(2)):
+    for _ in range(180):
+        try:
+            urllib.request.urlopen(url + "/models", timeout=10)
+            break
+        except Exception:
+            if server.poll() is not None:
+                raise SystemExit(open(f"{OUT}/logs/vllm-gpu{gpu}.log").read()[-3000:])
+            time.sleep(10)
+print("vLLM", vllm, "serving", dict(zip(MODELS, urls)))
+'''),
+("code", r'''
+procs = []
+for gpu, (model, url) in enumerate(zip(MODELS, urls)):
+    note = f"vLLM {vllm}, float16, --max-model-len {NUM_CTX}, Kaggle Tesla T4 (GPU {gpu}); scidatasim {commit[:12]}"
+    for i in range(1, PER_GPU + 1):
+        cmd = [sys.executable, tool, "run", "--out", study, "--model-name", model, "--served-model", model,
+               "--backend", "openai", "--openai-url", url, "--weights-revision", REVISIONS[model], "--note", note,
+               "--conditions", *CONDITIONS, "--episodes", str(EPISODES if not LIMIT else 2),
+               "--max-tokens", str(MAX_TOKENS), "--temperature", str(TEMPERATURE), "--shard", f"{i}/{PER_GPU}",
+               "--verbose"] + (["--limit", str(LIMIT)] if LIMIT else [])
+        procs.append(subprocess.Popen(cmd, stdout=open(f"{OUT}/logs/{gpu}-shard-{i}.log", "w"),
+                                      stderr=subprocess.STDOUT))
+
+def answered():
+    return sum(sum(1 for _ in open(f)) for f in glob.glob(f"{study}/models/*/*.jsonl"))
+
+t0, last = time.time(), 0
+while any(p.poll() is None for p in procs):
+    time.sleep(30)
+    if time.time() - last >= 300:
+        last = time.time()
+        print(f"{(time.time() - t0) / 60:.0f} min: {answered()} answers on disk, "
+              f"{sum(p.poll() is None for p in procs)} processes running", flush=True)
+for server in servers:
+    server.terminate()
+print("exit codes:", [p.returncode for p in procs], "(non-zero: see logs/*-shard-*.log)")
+'''),
+("code", r'''
+sh(f"{sys.executable} {tool} report --out {study}" + (f" --limit {LIMIT}" if LIMIT else ""))
+'''),
+]
+
 os.makedirs(OUT, exist_ok=True)
-for name, cells, gpu in [("isg_prepare.ipynb", PREPARE, False), ("isg_generate.ipynb", GENERATE, True)]:
+for name, cells, gpu in [("isg_prepare.ipynb", PREPARE, False), ("isg_generate.ipynb", GENERATE, True),
+                         ("model_study.ipynb", STUDY, True)]:
     with open(os.path.join(OUT, name), "w") as f:
         json.dump(nb(cells, gpu), f, indent=1)
         f.write("\n")

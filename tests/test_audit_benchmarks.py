@@ -783,7 +783,7 @@ def test_kaggle_notebooks_match_their_generator_and_parse(tmp_path):
     import sys
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     subprocess.run([sys.executable, os.path.join(root, "tools", "make_kaggle_notebooks.py"), str(tmp_path)], check=True)
-    for name in ("isg_prepare.ipynb", "isg_generate.ipynb"):
+    for name in ("isg_prepare.ipynb", "isg_generate.ipynb", "model_study.ipynb"):
         committed = json.load(open(os.path.join(root, "kaggle", name)))
         assert committed == json.load(open(tmp_path / name)), f"kaggle/{name} differs: rerun the generator"
         for cell in committed["cells"]:
@@ -796,6 +796,13 @@ def test_kaggle_notebooks_match_their_generator_and_parse(tmp_path):
     passed = set(re.findall(r'"(--[a-z][a-z-]+)"', generate))
     assert {"--backend", "--shard", "--stop-after", "--weights-revision", "--tokenizer"} <= passed
     assert all(flag in usage for flag in passed - {"--complete-prefix"}), passed  # the tool knows every option
+    cells = json.load(open(os.path.join(root, "kaggle", "model_study.ipynb")))["cells"]
+    study = "".join("".join(c["source"]) for c in cells)
+    usage = subprocess.run([sys.executable, os.path.join(root, "tools", "model_study.py"), "run", "--help"],
+                           capture_output=True, text=True, check=True).stdout
+    passed = set(re.findall(r'"(--[a-z][a-z-]+)"', study))
+    assert {"--shard", "--weights-revision", "--conditions", "--served-model"} <= passed
+    assert all(flag in usage for flag in passed), passed
 
 
 def test_isg_generate_retries_a_failed_seed_with_new_sampling_seeds_and_gives_up(tmp_path, monkeypatch, capsys):

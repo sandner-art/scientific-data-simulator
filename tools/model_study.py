@@ -1,0 +1,543 @@
+#!/usr/bin/env python
+"""Real language models on scidatasim's own law-discovery release, with and without the data.
+
+The testbed's claim is that on a release it generated itself the hidden truth and the leak status
+are known, so what a model does can be measured, not guessed. This tool runs that measurement
+with any model behind an OpenAI-compatible server (vLLM, llama.cpp, a hosted API), Ollama, or a
+Python function, and reports it against the reference solvers of example 13.
+
+    python tools/model_study.py build  --out study                 # the release, once (secret seeds)
+    python tools/model_study.py run    --out study --model-name Qwen/Qwen3-4B-Instruct-2507 \\
+        --backend openai --openai-url http://127.0.0.1:8000/v1 --conditions blind data twin agent
+    python tools/model_study.py report --out study
+
+Conditions (every model gets the same items, so models and conditions are paired):
+
+* ``blind``: the question alone (caption, question, choices): what the model knows without data.
+  Against the blind baseline (answers learned from the other answers) this separates prior
+  knowledge and cues in the wording from inference.
+* ``data``: the question with the run's measurements as a CSV table (the chart's points). The
+  difference ``data - blind`` per item is how much the data were used.
+* ``twin``: the same on the release's fresh twin, which was never published. Nobody can have
+  trained on either set (the seeds are secret and the release is new), so the gap ``data - twin``
+  must be null: a calibration of the contamination test with real models.
+* ``view``: the whole release with the evidence removed, questions in batches (the attacker of
+  example 12): can the release itself, or the model's prior, answer what should need the data?
+  Needs a context long enough for the view (``--max-view-chars``); a cut view is not sent.
+* ``agent``: the interactive environment of example 10 (counterfactual laws, a budget of three
+  experiments); every episode is diagnosed for process faults, among them answering the
+  textbook law instead of the measured one (``matches_textbook``).
+
+Every call goes through :class:`scidatasim.ai.LoggedClient` (logs under
+``models/<model>/logs/``), every answer is appended to ``models/<model>/<condition>.jsonl`` as
+soon as it arrives, and a new run skips what is there: runs can be stopped and resumed, and
+``--shard I/N`` splits the items over processes or machines. ``report`` puts all models and
+conditions in ``report.md`` and ``report.json`` with 95 % intervals that resample whole runs
+(questions about one run share its data).
+
+Everything under ``--out`` except ``release/public`` holds answers: keep it private.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import re
+import sys
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+import numpy as np
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from examples.example_13_law_release import run_experiment as ex13  # noqa: E402
+from scidatasim.ai import LLMAgent, LoggedClient  # noqa: E402
+from scidatasim.ai.attacker import ATTACK_INSTRUCTIONS, _answers_from_reply, build_view  # noqa: E402
+from scidatasim.ai.local import OllamaClient, OpenAICompatibleClient, shard as shard_items  # noqa: E402
+from scidatasim.diagnostics import (blind_baseline, cluster_bootstrap, diagnose_episode,  # noqa: E402
+                                    law_alternatives, summarize)
+from scidatasim.diagnostics.contamination import contamination_gap, pair_tasks  # noqa: E402
+from scidatasim.diagnostics.episodes import EpisodeLog  # noqa: E402
+from scidatasim.diagnostics.stats import binomial_p_greater  # noqa: E402
+from scidatasim.export.tasks import collect_bundle_tasks, public_view, read_tasks_jsonl, score  # noqa: E402
+
+CONDITIONS = ("blind", "data", "twin", "view", "agent")
+TEMPLATES = ex13.TEMPLATES
+ANSWER_LINE = re.compile(r"^\s*[*_#>\s]*ANSWER\s*[*_]*\s*:\s*[*_]*\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+
+FINAL = ("You may reason first. Your last line must be 'ANSWER: ' followed by exactly the response "
+         "asked for above, and nothing else.")
+BLIND = ("{prompt}\n\nThe chart and its measurements are NOT available to you. Answer from the question "
+         "alone; if you cannot know, give your best guess.\n\n" + FINAL)
+DATA = ("{prompt}\n\nThe chart is not shown; its {n} measured points are listed below as CSV "
+        "(x, y with noise).\n\n{csv}\n\n" + FINAL)
+
+
+# ---------------------------------------------------------------------------- paths and items
+def paths(out: str) -> Dict[str, str]:
+    release = os.path.join(out, "release")
+    private = os.path.join(release, "private")
+    return {"release": release, "public": os.path.join(release, "public"), "private": private,
+            "runs": os.path.join(private, "runs"), "twin": os.path.join(private, "twin"),
+            "key": os.path.join(private, "answer_key.jsonl"), "models": os.path.join(out, "models"),
+            "study": os.path.join(out, "study.json")}
+
+
+def safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "model"
+
+
+def release_tasks(out: str) -> List[Dict[str, Any]]:
+    p = paths(out)
+    if not os.path.isfile(p["key"]):
+        raise SystemExit(f"no release under {out}: run 'build' first")
+    return read_tasks_jsonl(p["key"])
+
+
+def twin_tasks(out: str) -> List[Dict[str, Any]]:
+    p = paths(out)
+    if not os.path.isdir(p["twin"]):
+        raise SystemExit("the release has no twin (built with --no-twin): the 'twin' condition needs one")
+    return collect_bundle_tasks(p["twin"])
+
+
+def csv_of(x: np.ndarray, y: np.ndarray) -> str:
+    return "x,y\n" + "\n".join(f"{a:.6g},{b:.6g}" for a, b in zip(x, y))
+
+
+def prompt_for(condition: str, task: Mapping[str, Any], obs: Mapping[str, Any]) -> str:
+    """The text sent for one question (``blind``, ``data`` and ``twin``)."""
+    text = public_view(dict(task)).get("prompt") or task.get("question")
+    if condition == "blind":
+        return BLIND.format(prompt=text)
+    x, y = obs[task["experiment_id"]]
+    return DATA.format(prompt=text, n=len(x), csv=csv_of(x, y))
+
+
+def extract_answer(reply: str) -> str:
+    """The text after the last ``ANSWER:`` line, or the whole reply when there is none."""
+    found = ANSWER_LINE.findall(reply or "")
+    return found[-1].strip().strip("`*_ ").strip() if found else (reply or "")
+
+
+def read_jsonl(path: str) -> List[Dict[str, Any]]:
+    if not os.path.isfile(path):
+        return []
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:  # a line cut by a kill: ignored, its item is asked again
+                    pass
+    return rows
+
+
+def append_jsonl(path: str, row: Mapping[str, Any]) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, default=str) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+# ---------------------------------------------------------------------------- build
+def cmd_build(args) -> int:
+    p = paths(args.out)
+    if os.path.isfile(p["key"]) and not args.force:
+        print(f"release exists under {p['release']} (--force rebuilds it, with new secret seeds)")
+        return 0
+    ns = argparse.Namespace(output_dir=p["release"], quick=False, snr_db=args.snr_db, replicates=args.replicates,
+                            suite_seed=None, base_seed=None, name=args.name, version=args.version, url=None,
+                            no_twin=args.no_twin)
+    code = ex13.build(ns)
+    if code:
+        return code
+    tasks = release_tasks(args.out)
+    import scidatasim
+    study = {"built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "scidatasim": scidatasim.__version__,
+             "runs": len({t["experiment_id"] for t in tasks}), "questions": len(tasks),
+             "snr_db": list(args.snr_db), "replicates": args.replicates, "twin": not args.no_twin}
+    with open(p["study"], "w", encoding="utf-8") as f:
+        json.dump(study, f, indent=2)
+    print(f"study release: {study['runs']} runs, {study['questions']} questions; keep {args.out} private "
+          f"except {p['public']}")
+    return 0
+
+
+# ---------------------------------------------------------------------------- run
+def make_client(args):
+    if args.client:
+        module, _, name = args.client.partition(":")
+        return getattr(importlib.import_module(module), name or "ask")
+    if args.backend == "ollama":
+        return OllamaClient(args.served_model or args.model_name, url=args.ollama_url, temperature=args.temperature,
+                            top_p=args.top_p, seed=args.seed, max_tokens=args.max_tokens, num_ctx=args.num_ctx)
+    return OpenAICompatibleClient(args.served_model or args.model_name, base_url=args.openai_url,
+                                  api_key_env=args.api_key_env, temperature=args.temperature, top_p=args.top_p,
+                                  max_tokens=args.max_tokens, seed=args.seed)
+
+
+def settings_of(args) -> Dict[str, Any]:
+    return {"temperature": args.temperature, "top_p": args.top_p, "max_tokens": args.max_tokens, "seed": args.seed,
+            "backend": "function" if args.client else args.backend}
+
+
+def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, client, path: str, log) -> int:
+    done = {r["id"] for r in read_jsonl(path)}
+    asked = 0
+    for task in tasks:
+        if task["id"] in done:
+            continue
+        t0 = time.time()
+        reply = client(prompt_for(condition, task, obs))
+        answer = extract_answer(reply)
+        append_jsonl(path, {"id": task["id"], "template": task["template"], "experiment_id": task["experiment_id"],
+                            "answer": answer, "reply": reply, "score": score(dict(task), answer),
+                            "seconds": round(time.time() - t0, 3)})
+        asked += 1
+        log(f"{condition} {asked}: {task['id']} -> {answer[:60]!r}")
+    return asked
+
+
+def run_view(tasks, client, path, public, batch_size, max_chars, log) -> int:
+    view = build_view(public, max_chars=max_chars, max_file_chars=max_chars)
+    if view.truncated:
+        raise SystemExit(f"the evidence-free view does not fit in --max-view-chars {max_chars} "
+                         f"(cut: {', '.join(view.truncated)}); raise it with a longer context, or leave 'view' out")
+    done = {b for r in read_jsonl(path) for b in [r.get("batch")]}
+    asked = 0
+    for k in range(0, len(tasks), batch_size):
+        batch = tasks[k:k + batch_size]
+        key = f"{batch[0]['id']}..{batch[-1]['id']}"
+        if key in done:
+            continue
+        listing = []
+        for t in batch:
+            q = public_view(dict(t))
+            item = {"id": q["id"], "question": q.get("question") or q.get("prompt"), "answer_type": q["answer_type"]}
+            if q.get("choices"):
+                item["choices"] = q["choices"]
+            listing.append(item)
+        t0 = time.time()
+        reply = client(f"{ATTACK_INSTRUCTIONS}\n\nRELEASE FILES (evidence removed)\n{view.text}\n\nQUESTIONS\n"
+                       f"{json.dumps(listing, indent=1)}\n\nYour JSON object (id -> answer):")
+        answers = _answers_from_reply(reply, [t["id"] for t in batch])
+        append_jsonl(path, {"batch": key, "ids": [t["id"] for t in batch], "answers": answers,
+                            "reply": reply, "seconds": round(time.time() - t0, 3)})
+        asked += 1
+        log(f"view batch {asked}: {len(answers)}/{len(batch)} answered")
+    return asked
+
+
+def env_spec() -> Dict[str, Any]:
+    from scidatasim.config import yaml_load
+    with open(os.path.join(ex13.EX10, "env.yaml"), encoding="utf-8") as f:
+        return yaml_load(f)
+
+
+def cmd_run(args) -> int:
+    p = paths(args.out)
+    tasks = release_tasks(args.out)
+    model_dir = os.path.join(p["models"], safe(args.model_name))
+    os.makedirs(os.path.join(model_dir, "logs"), exist_ok=True)
+    base = make_client(args)
+    info = {"model": args.model_name, "settings": settings_of(args), "weights_revision": args.weights_revision,
+            "note": args.note}
+    if hasattr(base, "describe"):
+        try:
+            info["server"] = base.describe()
+        except Exception as e:  # noqa: BLE001 - a description is a courtesy, not a requirement
+            info["server"] = {"error": str(e)}
+    with open(os.path.join(model_dir, "model.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2, default=str)
+    tag = "" if not args.shard else "." + args.shard.replace("/", "-of-")
+
+    def client_for(condition):
+        return LoggedClient(base, os.path.join(model_dir, "logs", f"{condition}{tag}.jsonl"), role=f"solver-{condition}"
+                            if condition != "agent" else "agent", model=args.model_name, settings=settings_of(args))
+
+    log = (lambda msg: print(msg, flush=True)) if args.verbose else (lambda msg: None)
+    mine = (lambda items: shard_items(items, args.shard)) if args.shard else (lambda items: list(items))
+    limit = (lambda items: items[: args.limit]) if args.limit else (lambda items: items)
+    for condition in args.conditions:
+        t0 = time.time()
+        out = os.path.join(model_dir, f"{condition}{tag}.jsonl")
+        if condition in ("blind", "data"):
+            items = mine(limit(tasks))
+            obs = ex13.observations(p["runs"], items) if condition == "data" else {}
+            n = run_questions(condition, items, obs, client_for(condition), out, log)
+        elif condition == "twin":
+            items = mine(limit(twin_tasks(args.out)))
+            n = run_questions("twin", items, ex13.observations(p["twin"], items), client_for("twin"), out, log)
+        elif condition == "view":
+            n = run_view(limit(tasks), client_for("view"), out, p["public"], args.batch_size, args.max_view_chars, log)
+        elif condition == "agent":
+            from scidatasim.diagnostics import run_episodes
+            from scidatasim.envs import ExperimentEnv
+            seeds = range(args.first_seed, args.first_seed + args.episodes)
+            ep_dir = os.path.join(model_dir, "episodes")
+            before = len(os.listdir(ep_dir)) if os.path.isdir(ep_dir) else 0
+            agent = LLMAgent(client_for("agent"))
+            run_episodes(ExperimentEnv(env_spec()), agent, seeds=seeds, out_dir=ep_dir, shard=args.shard)
+            n = len(os.listdir(ep_dir)) - before
+        else:
+            raise SystemExit(f"unknown condition {condition!r}; one of {', '.join(CONDITIONS)}")
+        print(f"{args.model_name} {condition}{' ' + args.shard if args.shard else ''}: {n} new "
+              f"({time.time() - t0:.0f} s)", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------- report
+def merged(model_dir: str, condition: str) -> List[Dict[str, Any]]:
+    rows = []
+    for name in sorted(os.listdir(model_dir)):
+        if name == f"{condition}.jsonl" or (name.startswith(f"{condition}.") and name.endswith(".jsonl")):
+            rows += read_jsonl(os.path.join(model_dir, name))
+    return rows
+
+
+def answers_of(rows: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+    return {r["id"]: r["answer"] for r in rows}
+
+
+def scores_for(tasks: Sequence[Mapping[str, Any]], answers: Mapping[str, Any]) -> np.ndarray:
+    """0/1 per task in order; a missing answer scores 0."""
+    return np.array([float(t["id"] in answers and score(dict(t), answers[t["id"]])) for t in tasks])
+
+
+def interval(values: np.ndarray, templates: Sequence[str], clusters: Sequence[str], n_resamples: int) -> Dict[str, Any]:
+    templates = np.asarray(templates)
+
+    def stat(idx):
+        out = {"all": float(values[idx].mean())}
+        for t in TEMPLATES:
+            sel = idx[templates[idx] == t]
+            out[t] = float(values[sel].mean()) if sel.size else None
+        return out
+    return cluster_bootstrap(stat, list(clusters), n_resamples=n_resamples)["values"]
+
+
+def fmt(v: Optional[Mapping[str, Any]]) -> str:
+    if not v or v.get("estimate") is None:
+        return ""
+    return f"{100 * v['estimate']:.1f} [{100 * v['lower']:.1f}, {100 * v['upper']:.1f}]"
+
+
+def view_result(tasks, rows) -> Dict[str, Any]:
+    answers: Dict[str, Any] = {}
+    for r in rows:
+        answers.update(r.get("answers") or {})
+    blind = blind_baseline(tasks)
+    out = {"answered": len(answers), "n": len(tasks), "templates": {}}
+    groups: Dict[str, List[Mapping[str, Any]]] = {}
+    for t in tasks:
+        groups.setdefault(t["template"], []).append(t)
+    for template, group in groups.items():
+        hits = sum(score(dict(t), answers[t["id"]]) >= 1 for t in group if t["id"] in answers)
+        b = blind[template]
+        null = max(b["accuracy"], b.get("position_accuracy", 0.0), b.get("constant_accuracy", 0.0),
+                   b.get("chance") or 0.0, 0.5 / len(group))
+        p = min(1.0, binomial_p_greater(int(hits), len(group), null) * max(1, len(groups)))
+        out["templates"][template] = {"n": len(group), "accuracy": hits / len(group), "null_rate": null, "p_value": p,
+                                      "flagged": bool(hits / len(group) > null and p < 0.05)}
+    return out
+
+
+def cmd_report(args) -> int:
+    p = paths(args.out)
+    tasks = release_tasks(args.out)
+    if args.limit:
+        tasks = tasks[: args.limit]
+    ids = [t["id"] for t in tasks]
+    templates = [t["template"] for t in tasks]
+    clusters = [t["experiment_id"] for t in tasks]
+    n = args.bootstrap
+    obs = ex13.observations(p["runs"], tasks)
+    reference = {
+        "blind baseline (answers learned from the other answers)":
+            {t: v["accuracy"] for t, v in blind_baseline(tasks).items()},
+        "curve fitting (all families, AIC)":
+            ex13.score_answers(tasks, ex13.classical_answers(tasks, obs))["templates"]}
+    reference = {name: {t: (v["accuracy"] if isinstance(v, dict) else v) for t, v in r.items()}
+                 for name, r in reference.items()}
+    report: Dict[str, Any] = {"release": json.load(open(p["study"], encoding="utf-8")) if os.path.isfile(p["study"]) else {},
+                              "items": len(tasks), "runs": len(set(clusters)), "reference": reference, "models": {}}
+    models = sorted(d for d in os.listdir(p["models"])) if os.path.isdir(p["models"]) else []
+    for name in models:
+        model_dir = os.path.join(p["models"], name)
+        info = json.load(open(os.path.join(model_dir, "model.json"), encoding="utf-8")) \
+            if os.path.isfile(os.path.join(model_dir, "model.json")) else {"model": name}
+        entry: Dict[str, Any] = {"model": info.get("model", name), "settings": info.get("settings"),
+                                 "weights_revision": info.get("weights_revision"), "note": info.get("note"),
+                                 "server": info.get("server"), "conditions": {}}
+        scores: Dict[str, np.ndarray] = {}
+        for condition in ("blind", "data"):
+            rows = merged(model_dir, condition)
+            if not rows:
+                continue
+            answers = answers_of(rows)
+            scores[condition] = scores_for(tasks, answers)
+            entry["conditions"][condition] = {
+                "answered": sum(i in answers for i in ids), "n": len(ids),
+                "seconds": round(sum(r.get("seconds", 0) for r in rows), 1),
+                "accuracy": interval(scores[condition], templates, clusters, n)}
+        if "blind" in scores and "data" in scores:
+            entry["conditions"]["data_minus_blind"] = interval(scores["data"] - scores["blind"], templates, clusters, n)
+        twin_rows = merged(model_dir, "twin")
+        if twin_rows and "data" in scores:
+            twin = twin_tasks(args.out)
+            pairs = pair_tasks(tasks, twin, p["runs"], p["twin"])
+            twin_answers = answers_of(twin_rows)
+            twin_scores = {t["id"]: float(score(dict(t), twin_answers[t["id"]])) for t in twin if t["id"] in twin_answers}
+            orig = dict(zip(ids, scores["data"]))
+            clus = dict(zip(ids, clusters))
+            try:
+                gap = contamination_gap(orig, twin_scores, pairs, templates=dict(zip(ids, templates)), clusters=clus)
+                entry["conditions"]["twin"] = {"pairs": gap.n_pairs, "original": gap.mean_original, "twin": gap.mean_twin,
+                                               "gap": gap.gap, "ci": list(gap.ci), "p_value": gap.p_value,
+                                               "by_template": {k: {"gap": v["gap"], "p_value": v["p_value"]}
+                                                               for k, v in gap.by_template.items()}}
+            except ValueError:
+                pass
+        view_rows = merged(model_dir, "view")
+        if view_rows:
+            entry["conditions"]["view"] = view_result(tasks, view_rows)
+        ep_dir = os.path.join(model_dir, "episodes")
+        if os.path.isdir(ep_dir):
+            logs = []
+            for f in sorted(os.listdir(ep_dir)):
+                if f.endswith(".json"):
+                    with open(os.path.join(ep_dir, f), encoding="utf-8") as fh:
+                        logs.append(EpisodeLog.from_dict(json.load(fh)))
+            if logs:
+                entry["conditions"]["agent"] = summarize([diagnose_episode(log, law_alternatives(log)) for log in logs])
+        report["models"][name] = entry
+    with open(os.path.join(args.out, "report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, default=str)
+    md = markdown(report)
+    with open(os.path.join(args.out, "report.md"), "w", encoding="utf-8") as f:
+        f.write(md)
+    print(md)
+    return 0
+
+
+def markdown(report: Mapping[str, Any]) -> str:
+    rel = report.get("release") or {}
+    lines = ["# Real models on scidatasim's law-discovery release", "",
+             f"{report['items']} questions about {report['runs']} runs"
+             + (f" (SNR {', '.join(f'{x:g}' for x in rel.get('snr_db', []))} dB, {rel.get('replicates')} replicate(s), "
+                f"built {rel.get('built', '?')} with scidatasim {rel.get('scidatasim', '?')})" if rel else "")
+             + ". Accuracy in %, 95 % intervals resampling whole runs.", "",
+             "## Accuracy", "", "| Solver | Condition | " + " | ".join(TEMPLATES) + " | all |",
+             "|---|---|" + "---|" * (len(TEMPLATES) + 1)]
+    if report["models"]:
+        listed = ["Models and settings:"]
+        for m in report["models"].values():
+            rev = f" at {m['weights_revision'][:12]}" if m.get("weights_revision") else ""
+            listed.append(f"- {m['model']}{rev}: {json.dumps(m.get('settings') or {})}"
+                          + (f"; {m['note']}" if m.get("note") else ""))
+        lines[4:4] = listed + [""]
+    for name, r in report["reference"].items():
+        lines.append(f"| {name} | reference | " + " | ".join(f"{100 * r[t]:.1f}" if t in r else "" for t in TEMPLATES)
+                     + " | |")
+    for m in report["models"].values():
+        for condition in ("blind", "data"):
+            c = m["conditions"].get(condition)
+            if c:
+                a = c["accuracy"]
+                lines.append(f"| {m['model']} | {condition} | " + " | ".join(fmt(a.get(t)) for t in TEMPLATES)
+                             + f" | {fmt(a.get('all'))} |")
+        d = m["conditions"].get("data_minus_blind")
+        if d:
+            lines.append(f"| {m['model']} | data − blind | " + " | ".join(fmt(d.get(t)) for t in TEMPLATES)
+                         + f" | {fmt(d.get('all'))} |")
+    twin = [(m["model"], m["conditions"]["twin"]) for m in report["models"].values() if "twin" in m["conditions"]]
+    if twin:
+        lines += ["", "## Twin (never published): data on the release minus data on the twin", "",
+                  "Nobody can have trained on either set, so the gap should be null.", "",
+                  "| Model | Pairs | Release | Twin | Gap [95 %] | p |", "|---|---|---|---|---|---|"]
+        for name, g in twin:
+            lines.append(f"| {name} | {g['pairs']} | {100 * g['original']:.1f} | {100 * g['twin']:.1f} | "
+                         f"{100 * g['gap']:+.1f} [{100 * g['ci'][0]:+.1f}, {100 * g['ci'][1]:+.1f}] | {g['p_value']:.3f} |")
+    view = [(m["model"], m["conditions"]["view"]) for m in report["models"].values() if "view" in m["conditions"]]
+    if view:
+        lines += ["", "## The release without its evidence", "",
+                  "| Model | Template | Accuracy | Null rate | p (Bonferroni) | |", "|---|---|---|---|---|---|"]
+        for name, v in view:
+            for t, r in sorted(v["templates"].items()):
+                lines.append(f"| {name} | {t} | {100 * r['accuracy']:.1f} | {100 * r['null_rate']:.1f} | "
+                             f"{r['p_value']:.3f} | {'FLAGGED' if r['flagged'] else ''} |")
+    agents = [(m["model"], m["conditions"]["agent"]) for m in report["models"].values() if "agent" in m["conditions"]]
+    if agents:
+        names = sorted({f for _, a in agents for f in a["flags"]})
+        lines += ["", "## Agent episodes (counterfactual laws, three experiments)", "",
+                  "Flag rates over the episodes where each applies.", "",
+                  "| Model | Episodes | Accuracy | Experiments | " + " | ".join(names) + " |",
+                  "|---|---|---|---|" + "---|" * len(names)]
+        for name, a in agents:
+            cells = [f"{a['flags'][f]['rate']:.2f} ({a['flags'][f]['applicable']})" if f in a["flags"] else ""
+                     for f in names]
+            lines.append(f"| {name} | {a['episodes']} | {100 * a['accuracy']:.1f} | {a['mean_experiments']:.1f} | "
+                         + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------- cli
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    b = sub.add_parser("build", help="build the release (secret seeds, a private twin)")
+    b.add_argument("--out", required=True)
+    b.add_argument("--snr-db", type=float, nargs="+", default=[40, 20])
+    b.add_argument("--replicates", type=int, default=3)
+    b.add_argument("--name", default="sds-law-discovery-study")
+    b.add_argument("--version", default="1.0.0")
+    b.add_argument("--no-twin", action="store_true")
+    b.add_argument("--force", action="store_true", help="build again (new seeds) over an existing release")
+    b.set_defaults(func=cmd_build)
+
+    r = sub.add_parser("run", help="ask one model; resumable; --shard I/N splits the items")
+    r.add_argument("--out", required=True)
+    r.add_argument("--model-name", required=True, help="model and version as it should be cited")
+    r.add_argument("--conditions", nargs="+", default=["blind", "data", "twin", "agent"], choices=CONDITIONS)
+    r.add_argument("--backend", choices=["openai", "ollama"], default="openai")
+    r.add_argument("--openai-url", default="http://127.0.0.1:8000/v1")
+    r.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    r.add_argument("--served-model", help="name the server knows the model by (default: --model-name)")
+    r.add_argument("--api-key-env", help="environment variable holding an API key (never recorded)")
+    r.add_argument("--client", metavar="MODULE:FUNCTION", help="a Python function prompt -> text instead of a server")
+    r.add_argument("--weights-revision", help="the weights' revision (e.g. the Hugging Face commit), recorded")
+    r.add_argument("--note", help="free text recorded with the model (machine, engine, dtype)")
+    r.add_argument("--temperature", type=float, default=0.0)
+    r.add_argument("--top-p", type=float, default=None)
+    r.add_argument("--max-tokens", type=int, default=2048)
+    r.add_argument("--num-ctx", type=int, default=None, help="Ollama context length")
+    r.add_argument("--seed", type=int, default=0)
+    r.add_argument("--shard", default=None, help="I/N: this process's part of the items")
+    r.add_argument("--limit", type=int, default=0, help="only the first N questions (a trial)")
+    r.add_argument("--episodes", type=int, default=24)
+    r.add_argument("--first-seed", type=int, default=1000, help="episode seeds first-seed ... (the same for every model)")
+    r.add_argument("--batch-size", type=int, default=10, help="questions per call in the 'view' condition")
+    r.add_argument("--max-view-chars", type=int, default=60000)
+    r.add_argument("--verbose", action="store_true")
+    r.set_defaults(func=cmd_run)
+
+    q = sub.add_parser("report", help="all models and conditions, with intervals over runs")
+    q.add_argument("--out", required=True)
+    q.add_argument("--bootstrap", type=int, default=2000)
+    q.add_argument("--limit", type=int, default=0, help="only the first N questions (as in a trial run)")
+    q.set_defaults(func=cmd_report)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
