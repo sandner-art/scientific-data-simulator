@@ -15,3 +15,14 @@ After the release: `tools/gaia_dr4_fetch.py` fetches the registered sample and
 
 `deviations_gaia_dr4.md` logs every change after registration and every choice the analysis
 code fixes that the record left open. Add to it before reading any result.
+
+## Before freezing a record with queries
+
+Check every query against the columns the service will have, from its data model or a
+TAP_SCHEMA export (`SELECT table_name, column_name FROM tap_schema.columns WHERE table_name LIKE 'gaiadr4.%'`):
+
+    sds check-queries preregistration.json --columns columns.csv --query companions=companions.sql
+
+Deviations D4 and D5 of the Gaia DR4 test were errors of this kind: three columns taken from the
+wrong table and one misnamed DR3 column, all visible in the draft data model. With a DR4 column
+list (`tests/data/gaia_dr4_columns.csv`) the check finds both and names the right table and column.

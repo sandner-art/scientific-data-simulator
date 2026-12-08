@@ -7,6 +7,7 @@
     sds examples run NAME [--quick] [--set name=value ...] [--output DIR] [--timeout S]
     sds examples check [--run-quick] [--only NAME ...]   validate manifests (and run quick modes)
     sds run CONFIG.yaml [--output DIR]   run one experiment configuration
+    sds check-queries RECORD --columns CATALOG   check a record's ADQL against a column catalog
     sds ui [--port N] [--runs-dir DIR]    start the UI (the separate scidatasim-ui package)
 """
 from __future__ import annotations
@@ -172,6 +173,25 @@ def _cmd_check_preregistration(args) -> int:
     return 0 if result["ok"] and not failed else 1
 
 
+def _cmd_check_queries(args) -> int:
+    from . import adql
+    from . import preregistration as pr
+    catalog = adql.load_catalog(args.columns)
+    record = pr.load(args.record) if args.record else {}
+    extra = []
+    for item in args.query or []:
+        name, _, path = item.rpartition("=")
+        with open(path, encoding="utf-8") as f:
+            extra.append((name or path, f.read()))
+    results = adql.check_record(record, catalog, extra)
+    if args.json:
+        import json
+        print(json.dumps(results, indent=1, default=sorted))
+    else:
+        print(adql.markdown(results))
+    return 1 if any(r["problems"] for r in results) else 0
+
+
 def _cmd_fallacies(args) -> int:
     import json
     from .diagnostics import logs
@@ -244,6 +264,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     chk.add_argument("--root", default=".")
     chk.add_argument("--json", action="store_true")
     chk.set_defaults(func=_cmd_check_preregistration)
+
+    cq = sub.add_parser("check-queries", help="check a record's ADQL against a column catalog, before the freeze")
+    cq.add_argument("record", nargs="?", help="record (JSON or YAML); every SELECT ... FROM string in it is checked")
+    cq.add_argument("--columns", required=True,
+                    help="catalog: CSV with table_name, column_name (a TAP_SCHEMA export) or JSON {table: [columns]}")
+    cq.add_argument("--query", action="append", metavar="[NAME=]FILE", help="a further query from a file (repeatable)")
+    cq.add_argument("--json", action="store_true")
+    cq.set_defaults(func=_cmd_check_queries)
 
     fal = sub.add_parser("fallacies", help="agent-fallacy flags for any event log, against an answer key")
     fal.add_argument("events", help="event log: JSONL, JSON, CSV, TSV or Parquet (episode, type, inputs, x, y, value)")
