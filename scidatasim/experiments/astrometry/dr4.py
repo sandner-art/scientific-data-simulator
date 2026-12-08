@@ -225,8 +225,10 @@ class Fetch:
                 self.manifest = json.load(f)
 
     def _save(self):
-        with open(self.manifest_path, "w", encoding="utf-8") as f:
+        tmp = self.manifest_path + ".part"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.manifest, f, indent=1)
+        os.replace(tmp, self.manifest_path)
 
     def _query(self, name: str, query: str, upload: Optional[str] = None) -> pd.DataFrame:
         path = os.path.join(self.out, f"{name}.csv")
@@ -237,7 +239,7 @@ class Fetch:
         if upload:  # D8: auxiliary tables as CSV; astropy cannot read some DR4 VOTable fields
             kwargs.update(upload_resource=upload, upload_table_name="sample", output_format="csv")
         table = _table(self.client.launch_job_async(query, **kwargs))
-        table.to_csv(path, index=False)
+        _to_csv(table, path)
         self.manifest["steps"][name] = {"query": query, "rows": int(len(table)),
                                         "retrieved_utc": pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")}
         self.manifest["files"][f"{name}.csv"] = sha256_path(path)
@@ -261,7 +263,7 @@ class Fetch:
         named = named.assign(name=[names.get(int(i), "") for i in named["dr3_source_id"]])
         sample = pd.concat(frames + [comp.assign(sample="dr3_companion"), named.assign(sample="named")],
                            ignore_index=True)
-        sample.to_csv(os.path.join(self.out, "sample.csv"), index=False)
+        _to_csv(sample, os.path.join(self.out, "sample.csv"))
         self.manifest["files"]["sample.csv"] = sha256_path(os.path.join(self.out, "sample.csv"))
         self._save()
         return sample
@@ -282,7 +284,7 @@ class Fetch:
             tried.append({"random_index_below": below, "rows": int(len(table))})
             if len(table) >= n:
                 break
-        table.to_csv(path, index=False)
+        _to_csv(table, path)
         self.manifest["steps"][name] = {"query": q, "registered_form": query, "rows": int(len(table)),
                                         "windows_tried": tried,
                                         "retrieved_utc": pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")}
@@ -310,17 +312,43 @@ class Fetch:
             name = f"epoch_astrometry_{k // self.batch:03d}.zip"
             path = os.path.join(self.out, name)
             files.append(path)
-            if os.path.exists(path):
+            if self._have_batch(name, path):
                 continue
             self.log(f"epoch astrometry {k + 1}-{min(k + self.batch, len(ids))} of {len(ids)}")
+            tmp = path + ".part"  # the file gets its final name only when complete
+            if os.path.exists(tmp):
+                os.remove(tmp)
             result = self.client.load_data(ids=ids[k:k + self.batch], data_release=self.data_release,
                                            retrieval_type="EPOCH_ASTROMETRY", data_structure=self.data_structure,
-                                           format=self.fmt, output_file=path)
-            if not os.path.exists(path):  # some astroquery versions return the tables instead of a file
+                                           format=self.fmt, output_file=tmp)
+            if os.path.exists(tmp):
+                os.replace(tmp, path)
+            else:  # newer astroquery ignores output_file and returns the tables
                 _write_tables(result, path)
             self.manifest["files"][name] = sha256_path(path)
             self._save()
         return files
+
+    def _have_batch(self, name: str, path: str) -> bool:
+        """A batch counts as fetched only if its file opens as a zip and the manifest has its hash;
+        anything else (a file cut by a crash or reset, or one the manifest never recorded) is
+        removed and fetched again."""
+        if not os.path.exists(path):
+            return False
+        if name in self.manifest["files"]:
+            import zipfile
+            try:
+                with zipfile.ZipFile(path):
+                    pass
+                if os.path.exists(path + ".part"):  # left by an attempt that a later run completed
+                    os.remove(path + ".part")
+                return True
+            except (zipfile.BadZipFile, OSError):
+                pass
+        self.log(f"{name}: incomplete or unrecorded, fetching it again")
+        os.remove(path)
+        self.manifest["files"].pop(name, None)
+        return False
 
     def run(self) -> Dict[str, Any]:
         sample = self.select()
@@ -329,9 +357,15 @@ class Fetch:
         return self.manifest
 
 
+def _to_csv(frame: pd.DataFrame, path: str) -> None:
+    """Write a CSV under its final name only once it is complete."""
+    frame.to_csv(path + ".part", index=False)
+    os.replace(path + ".part", path)
+
+
 def _write_tables(result, path: str) -> None:
     import zipfile
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(path + ".part", "w", zipfile.ZIP_DEFLATED) as zf:
         for name, tables in (result or {}).items():
             for i, table in enumerate(tables if isinstance(tables, list) else [tables]):
                 if hasattr(table, "colnames"):  # astropy: to_pandas() refuses multidimensional columns
@@ -343,6 +377,7 @@ def _write_tables(result, path: str) -> None:
                     if len(frame) and isinstance(frame[col].iloc[0], (list, np.ndarray)):
                         frame[col] = [json.dumps(np.asarray(v).tolist()) for v in frame[col]]
                 zf.writestr(f"{os.path.splitext(os.path.basename(name))[0]}_{i}.csv", frame.to_csv(index=False))
+    os.replace(path + ".part", path)
 
 
 def iter_sources(frame: pd.DataFrame) -> Iterable:

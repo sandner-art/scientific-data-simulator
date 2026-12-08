@@ -237,3 +237,35 @@ def test_failed_archive_job_reports_the_archive_message():
 
     with pytest.raises(RuntimeError, match="Query execution timeout"):
         dr4._table(Job())
+
+
+def test_interrupted_batches_are_fetched_again(tmp_path):
+    record = dr4.load_record(RECORD)
+    archive = FakeArchive()
+    out = str(tmp_path / "data")
+    logs = []
+    fetch = dr4.Fetch(archive, record, out, per_bin=3, batch=4, log=logs.append)
+    fetch.run()
+    files = sorted(f for f in os.listdir(out) if f.startswith("epoch_astrometry_"))
+    assert len(files) >= 3 and not [f for f in os.listdir(out) if f.endswith(".part")]
+    def members(f):
+        with zipfile.ZipFile(os.path.join(out, f)) as z:
+            return {n: z.read(n) for n in z.namelist()}
+    good = {f: members(f) for f in files}
+    # a reset cut one batch short, another finished after the manifest was last written
+    raw = open(os.path.join(out, files[0]), "rb").read()
+    with open(os.path.join(out, files[0]), "wb") as f:
+        f.write(raw[:100])
+    manifest = json.load(open(os.path.join(out, "manifest.json"), encoding="utf-8"))
+    del manifest["files"][files[1]]
+    json.dump(manifest, open(os.path.join(out, "manifest.json"), "w", encoding="utf-8"))
+    open(os.path.join(out, files[2] + ".part"), "wb").write(b"half")
+    n_calls = len(archive.queries)
+    logs.clear()
+    again = dr4.Fetch(archive, record, out, per_bin=3, batch=4, log=logs.append).run()
+    assert len(archive.queries) == n_calls  # no query repeated
+    assert sum("fetching it again" in line for line in logs) == 2
+    assert not [f for f in os.listdir(out) if f.endswith(".part")]
+    for f in files:
+        assert members(f) == good[f] and again["files"][f] == dr4.sha256_path(
+            os.path.join(out, f))
