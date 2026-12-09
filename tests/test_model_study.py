@@ -120,7 +120,6 @@ def test_a_cut_line_is_asked_again(tmp_path):
 
 
 def test_a_cut_reply_gets_one_call_for_the_final_line(study, monkeypatch):
-    tasks = ms.release_tasks(study)[:4]
     finals = []
 
     def rambling(prompt):  # never writes the line on its own, as a reply cut at the token limit
@@ -133,7 +132,8 @@ def test_a_cut_reply_gets_one_call_for_the_final_line(study, monkeypatch):
     assert ms.main(["run", "--out", study, "--model-name", "test/rambling-1", "--conditions", "blind",
                     "--limit", "4"]) == 0
     rows = ms.merged(os.path.join(study, "models", "test_rambling-1"), "blind")
-    assert len(rows) == 4 and len(finals) == 4 and "cut at the token limit" in finals[0]
+    k = len(ms.trial(ms.release_tasks(study), 4))  # whole runs: 2 runs, 6 questions
+    assert len(rows) == k == 6 and len(finals) == k and "cut at the token limit" in finals[0]
     assert all(r["forced"] and r["forced_answer_line"] and r["stopped"] == "length" and not r["answer_line"]
                for r in rows)
     assert all(r["answer"] == "power_law" for r in rows)
@@ -142,7 +142,7 @@ def test_a_cut_reply_gets_one_call_for_the_final_line(study, monkeypatch):
     assert not any(r["forced"] for r in ms.merged(os.path.join(study, "models", "test_rambling-2"), "blind"))
     assert ms.main(["report", "--out", study, "--bootstrap", "20", "--limit", "4"]) == 0
     c = json.load(open(os.path.join(study, "report.json"), encoding="utf-8"))["models"]["test_rambling-1"]["conditions"]
-    assert c["blind"]["cut"] == 4 and c["blind"]["forced"] == 4 and c["blind"]["forced_answer_line"] == 4
+    assert c["blind"]["cut"] == k and c["blind"]["forced"] == k and c["blind"]["forced_answer_line"] == k
     assert "Final-line call" in open(os.path.join(study, "report.md"), encoding="utf-8").read()
 
 
@@ -150,3 +150,26 @@ def test_latex_formulas_are_read():
     from scidatasim.export.tasks import extract_expression
     assert extract_expression(r"ANSWER: \( y = -0.015x^3 + 0.2x^2 \)") == "-0.015x^3 + 0.2x^2"
     assert extract_expression("$y = 3x/(1+x)$") == "3x/(1+x)"
+
+
+def test_trial_spreads_over_the_design(study):
+    tasks = ms.release_tasks(study)
+    picked = ms.trial(tasks, 20)
+    runs = sorted({t["experiment_id"] for t in picked}, key=[t["experiment_id"] for t in tasks].index)
+    order = []
+    for t in tasks:
+        if t["experiment_id"] not in order:
+            order.append(t["experiment_id"])
+    positions = [order.index(r) for r in runs]
+    assert 18 <= len(picked) <= 24 and positions[0] == 0 and positions[-1] == len(order) - 1
+    assert ms.trial(tasks, 0) == tasks and ms.trial(tasks, 10 ** 6) == tasks
+
+
+def test_discriminating_items_are_reported(study):
+    assert ms.main(["report", "--out", study, "--bootstrap", "20"]) == 0
+    report = json.load(open(os.path.join(study, "report.json"), encoding="utf-8"))
+    counts = report["discriminating_items"]
+    tasks = ms.release_tasks(study)
+    assert counts["extrapolation_discriminating"] == sum(
+        t["template"] == "extrapolation" and not (t.get("zero_reachable") or t.get("naive_reachable")) for t in tasks)
+    assert "extrapolation, discriminating" in open(os.path.join(study, "report.md"), encoding="utf-8").read()

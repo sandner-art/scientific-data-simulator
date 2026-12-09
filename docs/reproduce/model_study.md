@@ -64,6 +64,14 @@ instead of a server; `--api-key-env NAME` reads a key from the environment and n
   short call that shows its end and asks for the final line only. The report counts replies with
   an answer line, cut replies (`stopped: length` from the server) and those calls; a model that
   needed many of them is reported as such, not silently.
+- Overall accuracy mixes items any solver passes with items only the law answers. The columns
+  *formula, discriminating* and *extrapolation, discriminating* keep the items that a polynomial
+  fitted to the data, the answer 0 and the naive continuation all fail (private labels attached by
+  example 13); read the models there. In the second trial Qwen3-4B answered 0 to every
+  extrapolation without seeing data and passed all six, because the trial's few laws had decayed
+  to about 0 where it was asked.
+- `--limit N` (a trial) takes whole runs at even steps through the release, so it covers the
+  design; the first N questions would come from one or two laws.
 - The twin gap must be null: neither set was published. A significant gap here would mean the
   test, not the model, is off.
 - `matches_textbook` applies only to episodes whose counterfactual law differs from its textbook

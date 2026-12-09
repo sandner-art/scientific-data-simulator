@@ -108,6 +108,24 @@ def twin_tasks(out: str) -> List[Dict[str, Any]]:
     return collect_bundle_tasks(p["twin"])
 
 
+def trial(tasks: Sequence[Mapping[str, Any]], limit: int) -> List[Mapping[str, Any]]:
+    """About ``limit`` questions from runs spread evenly over the release (whole runs, in key order).
+
+    The key lists the replicates of one design point together, so its first questions come from
+    one or two laws; a trial on them says little (the blind baseline then gets the family right
+    every time). Taking runs at even steps through the key covers the design."""
+    if not limit or limit >= len(tasks):
+        return list(tasks)
+    runs: List[str] = []
+    for t in tasks:
+        if t["experiment_id"] not in runs:
+            runs.append(t["experiment_id"])
+    per_run = max(1, round(len(tasks) / len(runs)))
+    k = min(len(runs), max(1, -(-limit // per_run)))
+    chosen = {runs[int(i)] for i in np.linspace(0, len(runs) - 1, k).round()}
+    return [t for t in tasks if t["experiment_id"] in chosen]
+
+
 def csv_of(x: np.ndarray, y: np.ndarray) -> str:
     return "x,y\n" + "\n".join(f"{a:.6g},{b:.6g}" for a, b in zip(x, y))
 
@@ -297,7 +315,7 @@ def cmd_run(args) -> int:
 
     log = (lambda msg: print(msg, flush=True)) if args.verbose else (lambda msg: None)
     mine = (lambda items: shard_items(items, args.shard)) if args.shard else (lambda items: list(items))
-    limit = (lambda items: items[: args.limit]) if args.limit else (lambda items: items)
+    limit = (lambda items: trial(items, args.limit)) if args.limit else (lambda items: list(items))
     for condition in args.conditions:
         t0 = time.time()
         out = os.path.join(model_dir, f"{condition}{tag}.jsonl")
@@ -345,7 +363,19 @@ def scores_for(tasks: Sequence[Mapping[str, Any]], answers: Mapping[str, Any]) -
     return np.array([float(t["id"] in answers and score(dict(t), answers[t["id"]])) for t in tasks])
 
 
-def interval(values: np.ndarray, templates: Sequence[str], clusters: Sequence[str], n_resamples: int) -> Dict[str, Any]:
+#: items a solver without the law can pass (private labels from example 13's reference solvers):
+#: a formula a polynomial reaches, an extrapolation that 0 or the naive continuation reaches
+EXTRA = {"law_formula_discriminating": ("law_formula", ("polynomial_reachable",)),
+         "extrapolation_discriminating": ("extrapolation", ("zero_reachable", "naive_reachable"))}
+
+
+def discriminating_masks(tasks: Sequence[Mapping[str, Any]]) -> Dict[str, np.ndarray]:
+    return {name: np.array([t["template"] == template and not any(t.get(label) for label in labels) for t in tasks])
+            for name, (template, labels) in EXTRA.items()}
+
+
+def interval(values: np.ndarray, templates: Sequence[str], clusters: Sequence[str], n_resamples: int,
+             masks: Optional[Mapping[str, np.ndarray]] = None) -> Dict[str, Any]:
     templates = np.asarray(templates)
 
     def stat(idx):
@@ -353,6 +383,9 @@ def interval(values: np.ndarray, templates: Sequence[str], clusters: Sequence[st
         for t in TEMPLATES:
             sel = idx[templates[idx] == t]
             out[t] = float(values[sel].mean()) if sel.size else None
+        for name, mask in (masks or {}).items():
+            sel = idx[mask[idx]]
+            out[name] = float(values[sel].mean()) if sel.size else None
         return out
     return cluster_bootstrap(stat, list(clusters), n_resamples=n_resamples)["values"]
 
@@ -385,22 +418,27 @@ def view_result(tasks, rows) -> Dict[str, Any]:
 
 def cmd_report(args) -> int:
     p = paths(args.out)
-    tasks = release_tasks(args.out)
-    if args.limit:
-        tasks = tasks[: args.limit]
+    tasks = trial(release_tasks(args.out), args.limit)
     ids = [t["id"] for t in tasks]
     templates = [t["template"] for t in tasks]
     clusters = [t["experiment_id"] for t in tasks]
     n = args.bootstrap
     obs = ex13.observations(p["runs"], tasks)
+    masks = discriminating_masks(tasks)
+    curve = ex13.classical_answers(tasks, obs)
     reference = {
         "blind baseline (answers learned from the other answers)":
             {t: v["accuracy"] for t, v in blind_baseline(tasks).items()},
         "curve fitting (all families, AIC)":
-            ex13.score_answers(tasks, ex13.classical_answers(tasks, obs))["templates"]}
+            ex13.score_answers(tasks, curve)["templates"]}
     reference = {name: {t: (v["accuracy"] if isinstance(v, dict) else v) for t, v in r.items()}
                  for name, r in reference.items()}
-    report: Dict[str, Any] = {"release": json.load(open(p["study"], encoding="utf-8")) if os.path.isfile(p["study"]) else {},
+    for k, m in masks.items():
+        reference["curve fitting (all families, AIC)"][k] = (
+            float(np.mean([score(dict(t), curve[t["id"]]) for t, keep in zip(tasks, m) if keep and t["id"] in curve]))
+            if m.any() else None)
+    counts = {k: int(m.sum()) for k, m in masks.items()}
+    report: Dict[str, Any] = {"discriminating_items": counts, "release": json.load(open(p["study"], encoding="utf-8")) if os.path.isfile(p["study"]) else {},
                               "items": len(tasks), "runs": len(set(clusters)), "reference": reference, "models": {}}
     models = sorted(d for d in os.listdir(p["models"])) if os.path.isdir(p["models"]) else []
     for name in models:
@@ -425,12 +463,13 @@ def cmd_report(args) -> int:
                 "forced": sum(bool(r.get("forced")) for r in mine),
                 "forced_answer_line": sum(bool(r.get("forced_answer_line")) for r in mine),
                 "seconds": round(sum(r.get("seconds", 0) for r in rows), 1),
-                "accuracy": interval(scores[condition], templates, clusters, n)}
+                "accuracy": interval(scores[condition], templates, clusters, n, masks)}
         if "blind" in scores and "data" in scores:
-            entry["conditions"]["data_minus_blind"] = interval(scores["data"] - scores["blind"], templates, clusters, n)
+            entry["conditions"]["data_minus_blind"] = interval(scores["data"] - scores["blind"], templates, clusters, n,
+                                                               masks)
         twin_rows = merged(model_dir, "twin")
         if twin_rows and "data" in scores:
-            twin = twin_tasks(args.out)
+            twin = trial(twin_tasks(args.out), args.limit)
             pairs = pair_tasks(tasks, twin, p["runs"], p["twin"])
             twin_answers = answers_of(twin_rows)
             twin_scores = {t["id"]: float(score(dict(t), twin_answers[t["id"]])) for t in twin if t["id"] in twin_answers}
@@ -473,8 +512,15 @@ def markdown(report: Mapping[str, Any]) -> str:
              + (f" (SNR {', '.join(f'{x:g}' for x in rel.get('snr_db', []))} dB, {rel.get('replicates')} replicate(s), "
                 f"built {rel.get('built', '?')} with scidatasim {rel.get('scidatasim', '?')})" if rel else "")
              + ". Accuracy in %, 95 % intervals resampling whole runs.", "",
-             "## Accuracy", "", "| Solver | Condition | " + " | ".join(TEMPLATES) + " | all |",
-             "|---|---|" + "---|" * (len(TEMPLATES) + 1)]
+             "## Accuracy", "",
+             "*Discriminating* items are those a solver without the law cannot pass: formulas a polynomial "
+             "fitted to the data does not reach, extrapolations that neither 0 nor the naive continuation "
+             "reaches (private labels from example 13's reference solvers; "
+             + ", ".join(f"{v} {k.split('_discriminating')[0]}" for k, v in (report.get("discriminating_items") or {}).items())
+             + " items).", "",
+             "| Solver | Condition | " + " | ".join(TEMPLATES) + " | all | formula, discriminating | "
+             "extrapolation, discriminating |",
+             "|---|---|" + "---|" * (len(TEMPLATES) + 3)]
     if report["models"]:
         listed = ["Models and settings:"]
         for m in report["models"].values():
@@ -483,19 +529,20 @@ def markdown(report: Mapping[str, Any]) -> str:
                           + (f"; {m['note']}" if m.get("note") else ""))
         lines[4:4] = listed + [""]
     for name, r in report["reference"].items():
-        lines.append(f"| {name} | reference | " + " | ".join(f"{100 * r[t]:.1f}" if t in r else "" for t in TEMPLATES)
-                     + " | |")
+        cells = [f"{100 * r[t]:.1f}" if r.get(t) is not None else "" for t in TEMPLATES]
+        extra = [f"{100 * r[k]:.1f}" if r.get(k) is not None else "" for k in EXTRA]
+        lines.append(f"| {name} | reference | " + " | ".join(cells) + " | | " + " | ".join(extra) + " |")
     for m in report["models"].values():
         for condition in ("blind", "data"):
             c = m["conditions"].get(condition)
             if c:
                 a = c["accuracy"]
                 lines.append(f"| {m['model']} | {condition} | " + " | ".join(fmt(a.get(t)) for t in TEMPLATES)
-                             + f" | {fmt(a.get('all'))} |")
+                             + f" | {fmt(a.get('all'))} | " + " | ".join(fmt(a.get(k)) for k in EXTRA) + " |")
         d = m["conditions"].get("data_minus_blind")
         if d:
             lines.append(f"| {m['model']} | data − blind | " + " | ".join(fmt(d.get(t)) for t in TEMPLATES)
-                         + f" | {fmt(d.get('all'))} |")
+                         + f" | {fmt(d.get('all'))} | " + " | ".join(fmt(d.get(k)) for k in EXTRA) + " |")
     fmt_rows = [(m["model"], c, m["conditions"][c]) for m in report["models"].values() for c in ("blind", "data")
                 if c in m["conditions"]]
     if fmt_rows:
