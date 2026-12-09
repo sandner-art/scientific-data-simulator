@@ -178,6 +178,7 @@ def _formula_candidates(line: str):
     each also without a trailing remark in parentheses ("(exponent ~1.5)")."""
     import re
     from ..expressions import CONSTANTS, FUNCTIONS
+    line = re.sub(r"\\[()\[\]]|\$+", " ", line)  # LaTeX math delimiters: \( \) \[ \] $ $$
     pieces = []
     for sep in ("=", ":"):
         if sep in line:

@@ -44,7 +44,7 @@ def oracle(out):
 
 
 def run(out, monkeypatch, client, *extra):
-    monkeypatch.setattr(ms, "make_client", lambda args: client)
+    monkeypatch.setattr(ms, "make_client", lambda args, max_tokens=None: client)
     return ms.main(["run", "--out", out, "--model-name", "test/oracle-1", *extra])
 
 
@@ -84,7 +84,7 @@ def test_conditions_resume_and_report(study, monkeypatch):
 
 def test_shards_cover_every_item_once(study, monkeypatch):
     ask = oracle(study)
-    monkeypatch.setattr(ms, "make_client", lambda args: ask)
+    monkeypatch.setattr(ms, "make_client", lambda args, max_tokens=None: ask)
     for part in ("1/2", "2/2"):
         assert ms.main(["run", "--out", study, "--model-name", "test/sharded-1", "--conditions", "data",
                         "--shard", part]) == 0
@@ -100,7 +100,7 @@ def test_view_condition_flags_a_cheat(study, monkeypatch):
     def cheat(prompt):  # answers every listed id from the key: what a leak would look like
         ids = [i for i in tasks if f'"{i}"' in prompt]
         return json.dumps({i: tasks[i]["answer"] for i in ids})
-    monkeypatch.setattr(ms, "make_client", lambda args: cheat)
+    monkeypatch.setattr(ms, "make_client", lambda args, max_tokens=None: cheat)
     assert ms.main(["run", "--out", study, "--model-name", "test/cheat-1", "--conditions", "view",
                     "--batch-size", "27", "--max-view-chars", "200000"]) == 0
     assert ms.main(["report", "--out", study, "--bootstrap", "20"]) == 0
@@ -117,3 +117,36 @@ def test_a_cut_line_is_asked_again(tmp_path):
         f.write('{"id": "b", "ans')  # killed mid-write
     assert [r["id"] for r in ms.read_jsonl(path)] == ["a"]
     assert isinstance(argparse.Namespace(), argparse.Namespace)
+
+
+def test_a_cut_reply_gets_one_call_for_the_final_line(study, monkeypatch):
+    tasks = ms.release_tasks(study)[:4]
+    finals = []
+
+    def rambling(prompt):  # never writes the line on its own, as a reply cut at the token limit
+        if "YOUR EARLIER REPLY" in prompt:
+            finals.append(prompt)
+            return "ANSWER: power_law"
+        return "Let me compute the slope step by step: 0.61 / 0.63 = 0.97, then"
+    rambling.last = {"stopped": "length"}
+    monkeypatch.setattr(ms, "make_client", lambda args, max_tokens=None: rambling)
+    assert ms.main(["run", "--out", study, "--model-name", "test/rambling-1", "--conditions", "blind",
+                    "--limit", "4"]) == 0
+    rows = ms.merged(os.path.join(study, "models", "test_rambling-1"), "blind")
+    assert len(rows) == 4 and len(finals) == 4 and "cut at the token limit" in finals[0]
+    assert all(r["forced"] and r["forced_answer_line"] and r["stopped"] == "length" and not r["answer_line"]
+               for r in rows)
+    assert all(r["answer"] == "power_law" for r in rows)
+    assert ms.main(["run", "--out", study, "--model-name", "test/rambling-2", "--conditions", "blind",
+                    "--limit", "4", "--no-force-answer"]) == 0
+    assert not any(r["forced"] for r in ms.merged(os.path.join(study, "models", "test_rambling-2"), "blind"))
+    assert ms.main(["report", "--out", study, "--bootstrap", "20", "--limit", "4"]) == 0
+    c = json.load(open(os.path.join(study, "report.json"), encoding="utf-8"))["models"]["test_rambling-1"]["conditions"]
+    assert c["blind"]["cut"] == 4 and c["blind"]["forced"] == 4 and c["blind"]["forced_answer_line"] == 4
+    assert "Final-line call" in open(os.path.join(study, "report.md"), encoding="utf-8").read()
+
+
+def test_latex_formulas_are_read():
+    from scidatasim.export.tasks import extract_expression
+    assert extract_expression(r"ANSWER: \( y = -0.015x^3 + 0.2x^2 \)") == "-0.015x^3 + 0.2x^2"
+    assert extract_expression("$y = 3x/(1+x)$") == "3x/(1+x)"

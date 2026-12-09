@@ -58,8 +58,12 @@ instead of a server; `--api-key-env NAME` reads a key from the environment and n
 
 - The answer format: models may reason, and the last line `ANSWER: ...` is scored with the
   release's own rules (formulas over the data range and half of it beyond; numbers within the
-  stated tolerance; choices by name). A model that never writes the line is scored on its whole
-  reply, which usually fails for choices; the report gives the number answered.
+  stated tolerance; choices by name). Models do not know the token limit and do not budget for
+  it: in the first trial most of Qwen3-4B's replies with the data were cut at 2,048 tokens while
+  it still computed by hand. The default is now 8,192, and a reply without an answer line gets one
+  short call that shows its end and asks for the final line only. The report counts replies with
+  an answer line, cut replies (`stopped: length` from the server) and those calls; a model that
+  needed many of them is reported as such, not silently.
 - The twin gap must be null: neither set was published. A significant gap here would mean the
   test, not the model, is off.
 - `matches_textbook` applies only to episodes whose counterfactual law differs from its textbook

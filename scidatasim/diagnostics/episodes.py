@@ -112,7 +112,9 @@ def run_episodes(env, agent: Callable[[Dict[str, Any], EpisodeLog], Dict[str, An
         log = EpisodeLog(seed=seed, task=obs, target=env.spec.target, target_type=env.spec.target_type,
                          domain=env.domain, tolerance=env.formula_tolerance() if env.spec.target_type == "expression"
                          else float(env.spec.tolerance), budget=int(env.spec.budget))
-        limit = max_steps if max_steps is not None else int(env.spec.budget) + 3
+        # turns: every experiment, the answer, and room for a few invalid actions (they cost no budget,
+        # and with budget + 3 an agent that made three could not answer at all)
+        limit = max_steps if max_steps is not None else 2 * int(env.spec.budget) + 4
         for _ in range(limit):
             action = agent(obs, log)
             out = env.step(action)

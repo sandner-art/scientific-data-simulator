@@ -71,6 +71,9 @@ ANSWER_LINE = re.compile(r"^\s*[*_#>\s]*ANSWER\s*[*_]*\s*:\s*[*_]*\s*(.+?)\s*$",
 
 FINAL = ("You may reason first. Your last line must be 'ANSWER: ' followed by exactly the response "
          "asked for above, and nothing else.")
+FORCE = ("{prompt}\n\nYOUR EARLIER REPLY ({why}), its end:\n...{tail}\n\nGive your final answer now, in one "
+         "line: 'ANSWER: ' followed by exactly the response asked for above.")
+FORCE_TOKENS = 256
 BLIND = ("{prompt}\n\nThe chart and its measurements are NOT available to you. Answer from the question "
          "alone; if you cannot know, give your best guess.\n\n" + FINAL)
 DATA = ("{prompt}\n\nThe chart is not shown; its {n} measured points are listed below as CSV "
@@ -171,7 +174,10 @@ def cmd_build(args) -> int:
 
 
 # ---------------------------------------------------------------------------- run
-def make_client(args):
+def make_client(args, max_tokens: Optional[int] = None):
+    """The model client; ``max_tokens`` overrides ``--max-tokens`` (the short follow-up call)."""
+    if max_tokens is not None:
+        args = argparse.Namespace(**{**vars(args), "max_tokens": max_tokens})
     if args.client:
         module, _, name = args.client.partition(":")
         return getattr(importlib.import_module(module), name or "ask")
@@ -188,20 +194,41 @@ def settings_of(args) -> Dict[str, Any]:
             "backend": "function" if args.client else args.backend}
 
 
-def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, client, path: str, log) -> int:
+def has_answer_line(reply: str) -> bool:
+    return bool(ANSWER_LINE.search(reply or ""))
+
+
+def stop_reason(base) -> Optional[str]:
+    """How the server ended the last reply ('length' = cut at the token limit), where it says."""
+    last = getattr(base, "last", None) or {}
+    return last.get("stopped")
+
+
+def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, client, path: str, log,
+                  base=None, force=None) -> int:
+    """Ask each task once; a reply without an ANSWER line (usually one cut at the token limit) gets one
+    short follow-up asking for the final line (``force``), recorded as such."""
     done = {r["id"] for r in read_jsonl(path)}
     asked = 0
     for task in tasks:
         if task["id"] in done:
             continue
         t0 = time.time()
-        reply = client(prompt_for(condition, task, obs))
+        prompt = prompt_for(condition, task, obs)
+        reply = client(prompt)
+        row = {"id": task["id"], "template": task["template"], "experiment_id": task["experiment_id"],
+               "stopped": stop_reason(base), "answer_line": has_answer_line(reply), "forced": False}
         answer = extract_answer(reply)
-        append_jsonl(path, {"id": task["id"], "template": task["template"], "experiment_id": task["experiment_id"],
-                            "answer": answer, "reply": reply, "score": score(dict(task), answer),
-                            "seconds": round(time.time() - t0, 3)})
+        if force is not None and not row["answer_line"]:
+            why = "cut at the token limit" if row["stopped"] == "length" else "no ANSWER line"
+            forced = force(FORCE.format(prompt=prompt, why=why, tail=reply[-3000:]))
+            row.update(forced=True, forced_reply=forced, forced_answer_line=has_answer_line(forced))
+            if row["forced_answer_line"]:
+                answer = extract_answer(forced)
+        row.update(answer=answer, reply=reply, score=score(dict(task), answer), seconds=round(time.time() - t0, 3))
+        append_jsonl(path, row)
         asked += 1
-        log(f"{condition} {asked}: {task['id']} -> {answer[:60]!r}")
+        log(f"{condition} {asked}: {task['id']} -> {answer[:60]!r}{' (forced)' if row['forced'] else ''}")
     return asked
 
 
@@ -258,9 +285,15 @@ def cmd_run(args) -> int:
         json.dump(info, f, indent=2, default=str)
     tag = "" if not args.shard else "." + args.shard.replace("/", "-of-")
 
-    def client_for(condition):
-        return LoggedClient(base, os.path.join(model_dir, "logs", f"{condition}{tag}.jsonl"), role=f"solver-{condition}"
-                            if condition != "agent" else "agent", model=args.model_name, settings=settings_of(args))
+    def client_for(condition, client=None, role=None):
+        return LoggedClient(client or base, os.path.join(model_dir, "logs", f"{condition}{tag}.jsonl"),
+                            role=role or (f"solver-{condition}" if condition != "agent" else "agent"),
+                            model=args.model_name, settings=settings_of(args))
+
+    def forcing(condition):
+        if args.no_force_answer:
+            return None
+        return client_for(condition, make_client(args, FORCE_TOKENS), role=f"solver-{condition}-final")
 
     log = (lambda msg: print(msg, flush=True)) if args.verbose else (lambda msg: None)
     mine = (lambda items: shard_items(items, args.shard)) if args.shard else (lambda items: list(items))
@@ -271,10 +304,11 @@ def cmd_run(args) -> int:
         if condition in ("blind", "data"):
             items = mine(limit(tasks))
             obs = ex13.observations(p["runs"], items) if condition == "data" else {}
-            n = run_questions(condition, items, obs, client_for(condition), out, log)
+            n = run_questions(condition, items, obs, client_for(condition), out, log, base, forcing(condition))
         elif condition == "twin":
             items = mine(limit(twin_tasks(args.out)))
-            n = run_questions("twin", items, ex13.observations(p["twin"], items), client_for("twin"), out, log)
+            n = run_questions("twin", items, ex13.observations(p["twin"], items), client_for("twin"), out, log,
+                              base, forcing("twin"))
         elif condition == "view":
             n = run_view(limit(tasks), client_for("view"), out, p["public"], args.batch_size, args.max_view_chars, log)
         elif condition == "agent":
@@ -383,8 +417,13 @@ def cmd_report(args) -> int:
                 continue
             answers = answers_of(rows)
             scores[condition] = scores_for(tasks, answers)
+            mine = [r for r in rows if r["id"] in set(ids)]
             entry["conditions"][condition] = {
                 "answered": sum(i in answers for i in ids), "n": len(ids),
+                "answer_line": sum(bool(r.get("answer_line", True)) for r in mine),
+                "cut": sum(r.get("stopped") == "length" for r in mine),
+                "forced": sum(bool(r.get("forced")) for r in mine),
+                "forced_answer_line": sum(bool(r.get("forced_answer_line")) for r in mine),
                 "seconds": round(sum(r.get("seconds", 0) for r in rows), 1),
                 "accuracy": interval(scores[condition], templates, clusters, n)}
         if "blind" in scores and "data" in scores:
@@ -457,6 +496,15 @@ def markdown(report: Mapping[str, Any]) -> str:
         if d:
             lines.append(f"| {m['model']} | data − blind | " + " | ".join(fmt(d.get(t)) for t in TEMPLATES)
                          + f" | {fmt(d.get('all'))} |")
+    fmt_rows = [(m["model"], c, m["conditions"][c]) for m in report["models"].values() for c in ("blind", "data")
+                if c in m["conditions"]]
+    if fmt_rows:
+        lines += ["", "Replies: with an ANSWER line; cut at the token limit; followed by a call for the final line "
+                  "(and how many of those gave it).", "",
+                  "| Model | Condition | Items | ANSWER line | Cut | Final-line call (gave it) |", "|---|---|---|---|---|---|"]
+        for name, c, v in fmt_rows:
+            lines.append(f"| {name} | {c} | {v['n']} | {v.get('answer_line', '')} | {v.get('cut', '')} | "
+                         f"{v.get('forced', '')} ({v.get('forced_answer_line', '')}) |")
     twin = [(m["model"], m["conditions"]["twin"]) for m in report["models"].values() if "twin" in m["conditions"]]
     if twin:
         lines += ["", "## Twin (never published): data on the release minus data on the twin", "",
@@ -517,7 +565,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     r.add_argument("--note", help="free text recorded with the model (machine, engine, dtype)")
     r.add_argument("--temperature", type=float, default=0.0)
     r.add_argument("--top-p", type=float, default=None)
-    r.add_argument("--max-tokens", type=int, default=2048)
+    r.add_argument("--max-tokens", type=int, default=8192,
+                   help="per reply; small models reason at length over 40 points (2048 cut most of Qwen3-4B's)")
+    r.add_argument("--no-force-answer", action="store_true",
+                   help="do not follow a reply without an ANSWER line with a short call for the final line")
     r.add_argument("--num-ctx", type=int, default=None, help="Ollama context length")
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--shard", default=None, help="I/N: this process's part of the items")

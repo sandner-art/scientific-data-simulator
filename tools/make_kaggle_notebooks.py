@@ -367,7 +367,8 @@ CONDITIONS = ["blind", "data", "twin", "agent"]
 EPISODES = 24            # agent episodes per model (seeds 1000 ... 1023, the same for every model)
 PER_GPU = 8              # processes per GPU (the server batches their calls); the shards: --shard i/PER_GPU
 NUM_CTX = 16384          # vLLM --max-model-len
-MAX_TOKENS = 2048        # per reply
+MAX_TOKENS = 8192        # per reply (2048 cut most of Qwen3-4B's replies mid-reasoning); a reply without an
+                         # ANSWER line gets one short call for the final line, counted in the report
 TEMPERATURE = 0.0
 LIMIT = 0                # e.g. 20: a short trial on the first questions
 OUT = "/kaggle/working"
