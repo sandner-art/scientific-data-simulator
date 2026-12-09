@@ -466,7 +466,7 @@ tools/            make_readme_figures.py (regenerates docs/images), ci_failures.
 
 If you use Scientific Data Simulator in your research, please cite it:
 
-> Sandner, D. (2026). Scientific Data Simulator (scidatasim): A Modular Testbed for Synthetic Scientific Data with Open or Hidden Ground Truth (Version 0.7.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24362514
+> Sandner, D. (2026). Scientific Data Simulator (scidatasim): A Modular Testbed for Synthetic Scientific Data with Open or Hidden Ground Truth (Version 0.8.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24362513
 
 Cite the version you used: each release has its own DOI, listed on the [Zenodo record](https://doi.org/10.5281/zenodo.24362513) (this DOI always resolves to the latest version). Results record the version that produced them.
 
