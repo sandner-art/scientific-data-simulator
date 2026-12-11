@@ -5,6 +5,7 @@ Versions 0.2–0.6 were development steps; they were first released together in 
 ## Unreleased (0.9.0.dev0)
 
 - Development toward 0.9.0. CITATION.cff and the README cite 0.8.0 until its version DOI is added.
+- **Model study: the `tool` condition** (`tools/model_study.py --conditions tool --allow-code-execution`). The model gets the run's measurements as numpy arrays and a Python interpreter: it writes a code block, sees what it prints (stdout and errors, cut at 4,000 characters), up to four times, then answers. This is what an agentic scientist has; the two Kaggle trials showed that without it a 4B model cannot fit a formula by mental arithmetic (0 % in both). The report adds `tool - data` with intervals over runs and how the code was used (items answered with code, runs per item, runs that failed). The code runs in a separate isolated Python process (an empty folder holding only the data, a minimal environment, a wall-clock limit and, on POSIX, CPU and memory limits), which limits accidents rather than attacks, so the condition must be allowed explicitly and is meant for a disposable machine; the Kaggle notebook includes it.
 
 ## 0.8.0 (2026-12-09)
 

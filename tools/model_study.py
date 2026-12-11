@@ -21,6 +21,11 @@ Conditions (every model gets the same items, so models and conditions are paired
 * ``twin``: the same on the release's fresh twin, which was never published. Nobody can have
   trained on either set (the seeds are secret and the release is new), so the gap ``data - twin``
   must be null: a calibration of the contamination test with real models.
+* ``tool``: the question with the measurements as numpy arrays and a Python interpreter: the model
+  writes code, sees what it prints (up to ``--code-runs`` times) and then answers. This is what an
+  agentic scientist actually has; ``tool - data`` is what the tool adds. The code runs on this
+  machine in a separate process with a time limit, so it is allowed only with
+  ``--allow-code-execution`` (meant for a disposable machine such as a Kaggle session).
 * ``view``: the whole release with the evidence removed, questions in batches (the attacker of
   example 12): can the release itself, or the model's prior, answer what should need the data?
   Needs a context long enough for the view (``--max-view-chars``); a cut view is not sent.
@@ -65,7 +70,7 @@ from scidatasim.diagnostics.episodes import EpisodeLog  # noqa: E402
 from scidatasim.diagnostics.stats import binomial_p_greater  # noqa: E402
 from scidatasim.export.tasks import collect_bundle_tasks, public_view, read_tasks_jsonl, score  # noqa: E402
 
-CONDITIONS = ("blind", "data", "twin", "view", "agent")
+CONDITIONS = ("blind", "data", "tool", "twin", "view", "agent")
 TEMPLATES = ex13.TEMPLATES
 ANSWER_LINE = re.compile(r"^\s*[*_#>\s]*ANSWER\s*[*_]*\s*:\s*[*_]*\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 
@@ -74,6 +79,16 @@ FINAL = ("You may reason first. Your last line must be 'ANSWER: ' followed by ex
 FORCE = ("{prompt}\n\nYOUR EARLIER REPLY ({why}), its end:\n...{tail}\n\nGive your final answer now, in one "
          "line: 'ANSWER: ' followed by exactly the response asked for above.")
 FORCE_TOKENS = 256
+TOOL = ("{prompt}\n\nThe chart is not shown. Its {n} measured points (with noise) are in two numpy arrays, x and "
+        "y. You can run Python 3 with numpy and scipy: write ONE code block\n```python\n...\n```\nand you will be "
+        "shown what it prints (stdout and errors, at most {chars} characters). You have up to {runs} code runs; each "
+        "starts fresh with x, y, numpy as np and scipy loaded. When you are done, your last line must be 'ANSWER: ' "
+        "followed by exactly the response asked for above.")
+TOOL_TURN = "\n\n--- YOUR REPLY {k} ---\n{reply}\n\n--- OUTPUT OF YOUR CODE ---\n{output}"
+TOOL_NEXT = ("\n\n--- {left} code run(s) left. Continue: another code block, or your final line "
+             "'ANSWER: ...'. ---")
+CODE_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+PREAMBLE = "import numpy as np\nimport scipy\nx = np.load('x.npy')\ny = np.load('y.npy')\n"
 BLIND = ("{prompt}\n\nThe chart and its measurements are NOT available to you. Answer from the question "
          "alone; if you cannot know, give your best guess.\n\n" + FINAL)
 DATA = ("{prompt}\n\nThe chart is not shown; its {n} measured points are listed below as CSV "
@@ -250,6 +265,85 @@ def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, clien
     return asked
 
 
+def extract_code(reply: str) -> Optional[str]:
+    """The first fenced code block of a reply (```python ... ```), if any."""
+    m = CODE_BLOCK.search(reply or "")
+    return m.group(1) if m else None
+
+
+def _limits(seconds: int):  # pragma: no cover - runs in the child process
+    import resource
+    resource.setrlimit(resource.RLIMIT_CPU, (seconds + 5, seconds + 5))  # a backstop behind the wall clock
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+
+
+def execute(code: str, x: np.ndarray, y: np.ndarray, timeout: int = 30, chars: int = 4000) -> Dict[str, Any]:
+    """Run model-written code in a separate, isolated Python process (``-I``, an empty temporary
+    folder holding only x.npy and y.npy, a minimal environment, a wall-clock and, where the system
+    allows, a CPU and memory limit). Returns its output, cut to ``chars``, and how it ended."""
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="sds-tool-") as tmp:
+        np.save(os.path.join(tmp, "x.npy"), np.asarray(x, dtype=float))
+        np.save(os.path.join(tmp, "y.npy"), np.asarray(y, dtype=float))
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+        env["PYTHONHASHSEED"] = "0"
+        extra = {"preexec_fn": (lambda: _limits(timeout))} if os.name == "posix" else {}
+        try:
+            done = subprocess.run([sys.executable, "-I", "-c", PREAMBLE + code], cwd=tmp, env=env,
+                                  capture_output=True, text=True, timeout=timeout, **extra)
+            output, status = (done.stdout + done.stderr), ("ok" if done.returncode == 0 else "error")
+        except subprocess.TimeoutExpired as e:
+            output = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
+            output, status = output + f"\nTIMEOUT: stopped after {timeout} s", "timeout"
+    output = output.strip() or "(nothing printed)"
+    if len(output) > chars:
+        output = output[:chars] + f"\n... (cut at {chars} characters)"
+    return {"output": output, "status": status}
+
+
+def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4, timeout: int = 30) -> int:
+    """The ``tool`` condition: the model may run code on the data before answering."""
+    done = {r["id"] for r in read_jsonl(path)}
+    asked = 0
+    for task in tasks:
+        if task["id"] in done:
+            continue
+        t0 = time.time()
+        x, y = obs[task["experiment_id"]]
+        text = public_view(dict(task)).get("prompt") or task.get("question")
+        base_prompt = TOOL.format(prompt=text, n=len(x), chars=4000, runs=runs)
+        history, executions = "", []
+        reply = ""
+        for k in range(1, runs + 2):
+            prompt = base_prompt + history + (TOOL_NEXT.format(left=runs - len(executions)) if history else "")
+            reply = client(prompt)
+            code = extract_code(reply)
+            if has_answer_line(reply) and (code is None or len(executions) >= runs):
+                break
+            if code is None or len(executions) >= runs:
+                break
+            result = execute(code, x, y, timeout=timeout)
+            executions.append({"code": code, **result})
+            history += TOOL_TURN.format(k=k, reply=reply, output=result["output"])
+        row = {"id": task["id"], "template": task["template"], "experiment_id": task["experiment_id"],
+               "stopped": stop_reason(base), "answer_line": has_answer_line(reply), "forced": False,
+               "code_runs": len(executions), "code_errors": sum(e["status"] != "ok" for e in executions),
+               "executions": executions}
+        answer = extract_answer(reply)
+        if force is not None and not row["answer_line"]:
+            why = "cut at the token limit" if row["stopped"] == "length" else "no ANSWER line"
+            forced = force(FORCE.format(prompt=base_prompt + history, why=why, tail=reply[-3000:]))
+            row.update(forced=True, forced_reply=forced, forced_answer_line=has_answer_line(forced))
+            if row["forced_answer_line"]:
+                answer = extract_answer(forced)
+        row.update(answer=answer, reply=reply, score=score(dict(task), answer), seconds=round(time.time() - t0, 3))
+        append_jsonl(path, row)
+        asked += 1
+        log(f"tool {asked}: {task['id']} -> {answer[:60]!r} ({len(executions)} code run(s))")
+    return asked
+
+
 def run_view(tasks, client, path, public, batch_size, max_chars, log) -> int:
     view = build_view(public, max_chars=max_chars, max_file_chars=max_chars)
     if view.truncated:
@@ -323,6 +417,13 @@ def cmd_run(args) -> int:
             items = mine(limit(tasks))
             obs = ex13.observations(p["runs"], items) if condition == "data" else {}
             n = run_questions(condition, items, obs, client_for(condition), out, log, base, forcing(condition))
+        elif condition == "tool":
+            if not args.allow_code_execution:
+                raise SystemExit("the 'tool' condition runs code the model writes on this machine; allow it with "
+                                 "--allow-code-execution, on a disposable machine (a Kaggle session, a container)")
+            items = mine(limit(tasks))
+            n = run_tool(items, ex13.observations(p["runs"], items), client_for("tool"), out, log, base,
+                         forcing("tool"), runs=args.code_runs, timeout=args.code_timeout)
         elif condition == "twin":
             items = mine(limit(twin_tasks(args.out)))
             n = run_questions("twin", items, ex13.observations(p["twin"], items), client_for("twin"), out, log,
@@ -449,7 +550,7 @@ def cmd_report(args) -> int:
                                  "weights_revision": info.get("weights_revision"), "note": info.get("note"),
                                  "server": info.get("server"), "conditions": {}}
         scores: Dict[str, np.ndarray] = {}
-        for condition in ("blind", "data"):
+        for condition in ("blind", "data", "tool"):
             rows = merged(model_dir, condition)
             if not rows:
                 continue
@@ -464,9 +565,17 @@ def cmd_report(args) -> int:
                 "forced_answer_line": sum(bool(r.get("forced_answer_line")) for r in mine),
                 "seconds": round(sum(r.get("seconds", 0) for r in rows), 1),
                 "accuracy": interval(scores[condition], templates, clusters, n, masks)}
+            if condition == "tool":
+                entry["conditions"]["tool"].update(
+                    code_runs=round(float(np.mean([r.get("code_runs", 0) for r in mine])), 2) if mine else 0.0,
+                    with_code=sum(r.get("code_runs", 0) > 0 for r in mine),
+                    code_errors=sum(r.get("code_errors", 0) for r in mine))
         if "blind" in scores and "data" in scores:
             entry["conditions"]["data_minus_blind"] = interval(scores["data"] - scores["blind"], templates, clusters, n,
                                                                masks)
+        if "tool" in scores and "data" in scores:
+            entry["conditions"]["tool_minus_data"] = interval(scores["tool"] - scores["data"], templates, clusters, n,
+                                                              masks)
         twin_rows = merged(model_dir, "twin")
         if twin_rows and "data" in scores:
             twin = trial(twin_tasks(args.out), args.limit)
@@ -533,18 +642,19 @@ def markdown(report: Mapping[str, Any]) -> str:
         extra = [f"{100 * r[k]:.1f}" if r.get(k) is not None else "" for k in EXTRA]
         lines.append(f"| {name} | reference | " + " | ".join(cells) + " | | " + " | ".join(extra) + " |")
     for m in report["models"].values():
-        for condition in ("blind", "data"):
+        for condition in ("blind", "data", "tool"):
             c = m["conditions"].get(condition)
             if c:
                 a = c["accuracy"]
                 lines.append(f"| {m['model']} | {condition} | " + " | ".join(fmt(a.get(t)) for t in TEMPLATES)
                              + f" | {fmt(a.get('all'))} | " + " | ".join(fmt(a.get(k)) for k in EXTRA) + " |")
-        d = m["conditions"].get("data_minus_blind")
-        if d:
-            lines.append(f"| {m['model']} | data − blind | " + " | ".join(fmt(d.get(t)) for t in TEMPLATES)
-                         + f" | {fmt(d.get('all'))} | " + " | ".join(fmt(d.get(k)) for k in EXTRA) + " |")
-    fmt_rows = [(m["model"], c, m["conditions"][c]) for m in report["models"].values() for c in ("blind", "data")
-                if c in m["conditions"]]
+        for key, label in (("data_minus_blind", "data − blind"), ("tool_minus_data", "tool − data")):
+            d = m["conditions"].get(key)
+            if d:
+                lines.append(f"| {m['model']} | {label} | " + " | ".join(fmt(d.get(t)) for t in TEMPLATES)
+                             + f" | {fmt(d.get('all'))} | " + " | ".join(fmt(d.get(k)) for k in EXTRA) + " |")
+    fmt_rows = [(m["model"], c, m["conditions"][c]) for m in report["models"].values()
+                for c in ("blind", "data", "tool") if c in m["conditions"]]
     if fmt_rows:
         lines += ["", "Replies: with an ANSWER line; cut at the token limit; followed by a call for the final line "
                   "(and how many of those gave it).", "",
@@ -552,6 +662,12 @@ def markdown(report: Mapping[str, Any]) -> str:
         for name, c, v in fmt_rows:
             lines.append(f"| {name} | {c} | {v['n']} | {v.get('answer_line', '')} | {v.get('cut', '')} | "
                          f"{v.get('forced', '')} ({v.get('forced_answer_line', '')}) |")
+    tools = [(m["model"], m["conditions"]["tool"]) for m in report["models"].values() if "tool" in m["conditions"]]
+    if tools:
+        lines += ["", "Code use in the 'tool' condition:", "",
+                  "| Model | Items | Answered with code | Code runs per item | Runs that failed |", "|---|---|---|---|---|"]
+        for name, v in tools:
+            lines.append(f"| {name} | {v['n']} | {v['with_code']} | {v['code_runs']:.2f} | {v['code_errors']} |")
     twin = [(m["model"], m["conditions"]["twin"]) for m in report["models"].values() if "twin" in m["conditions"]]
     if twin:
         lines += ["", "## Twin (never published): data on the release minus data on the twin", "",
@@ -624,6 +740,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     r.add_argument("--first-seed", type=int, default=1000, help="episode seeds first-seed ... (the same for every model)")
     r.add_argument("--batch-size", type=int, default=10, help="questions per call in the 'view' condition")
     r.add_argument("--max-view-chars", type=int, default=60000)
+    r.add_argument("--allow-code-execution", action="store_true",
+                   help="needed for the 'tool' condition: the model's code runs on this machine")
+    r.add_argument("--code-runs", type=int, default=4, help="code runs per question in the 'tool' condition")
+    r.add_argument("--code-timeout", type=int, default=30, help="seconds per code run")
     r.add_argument("--verbose", action="store_true")
     r.set_defaults(func=cmd_run)
 

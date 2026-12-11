@@ -11,6 +11,7 @@ outside check of the instruments on another group's benchmark.
 |---|---|---|
 | `blind` | the question alone (caption, question, choices) | prior knowledge and cues in the wording, against the blind baseline |
 | `data` | the question and the run's 30 measured points as CSV | inference; `data − blind` per item is how much the data were used |
+| `tool` | the measurements as numpy arrays and a Python interpreter (up to four code runs, each output shown) | what an agentic scientist actually has; `tool − data` is what running code adds |
 | `twin` | the same on the release's fresh twin, never published | the contamination gap with real models; null by construction, so a calibration of the test |
 | `view` | the whole release with the evidence removed (needs a long context) | whether the release or the model's prior answers what should need the data |
 | `agent` | the interactive environment of example 10 (counterfactual laws, three experiments) | process faults, among them answering the textbook law instead of the measured one |
@@ -35,6 +36,12 @@ python tools/model_study.py run    --out study --model-name Qwen/Qwen3-4B-Instru
     --weights-revision <commit> --shard 1/4                      # and 2/4, 3/4, 4/4 in parallel
 python tools/model_study.py report --out study
 ```
+
+The `tool` condition runs code the model writes, on the machine that runs the study: in a separate
+Python process (`-I`, an empty temporary folder holding only `x.npy` and `y.npy`, a minimal
+environment, 30 s wall clock and, on Linux and macOS, CPU and 2 GB memory limits). That limits
+accidents, not a determined attacker, so it needs `--allow-code-execution` and belongs on a
+disposable machine (the Kaggle notebook turns it on there).
 
 `--client module:function` takes any Python function `prompt -> text` (a hosted API, for example)
 instead of a server; `--api-key-env NAME` reads a key from the environment and never records it.

@@ -173,3 +173,50 @@ def test_discriminating_items_are_reported(study):
     assert counts["extrapolation_discriminating"] == sum(
         t["template"] == "extrapolation" and not (t.get("zero_reachable") or t.get("naive_reachable")) for t in tasks)
     assert "extrapolation, discriminating" in open(os.path.join(study, "report.md"), encoding="utf-8").read()
+
+
+def test_tool_condition_runs_code_and_answers(study, monkeypatch):
+    import re
+    import numpy as np
+    tasks = ms.release_tasks(study)
+    key = {t["id"]: t for t in tasks}
+    obs = ms.ex13.observations(ms.paths(study)["runs"], tasks)
+    run_of = {f"{round(float(np.max(y)), 6)}": run for run, (x, y) in obs.items()}
+    seen = []
+
+    def coder(prompt):  # first a code block, then the answer it would have computed from the output
+        seen.append(prompt)
+        if "OUTPUT OF YOUR CODE" not in prompt:
+            return "Let me look at the data.\n```python\nprint('points', len(x), round(float(np.max(y)), 6))\n```"
+        run = run_of[re.search(r"OUTPUT OF YOUR CODE ---\npoints \d+ (\S+)", prompt).group(1)]
+        task = next(t for t in tasks if t["experiment_id"] == run and (ms.public_view(dict(t)).get("prompt") or "")
+                    in prompt)
+        return f"Fitted.\nANSWER: {answer_text(task)}"
+    monkeypatch.setattr(ms, "make_client", lambda args, max_tokens=None: coder)
+    with pytest.raises(SystemExit):  # code runs only when allowed
+        ms.main(["run", "--out", study, "--model-name", "test/coder-1", "--conditions", "tool", "--limit", "4"])
+    assert ms.main(["run", "--out", study, "--model-name", "test/coder-1", "--conditions", "tool", "--limit", "4",
+                    "--allow-code-execution"]) == 0
+    rows = ms.merged(os.path.join(study, "models", "test_coder-1"), "tool")
+    assert rows and all(r["code_runs"] == 1 and r["code_errors"] == 0 for r in rows)
+    first = rows[0]["executions"][0]["output"]
+    assert first.startswith("points ") and first.split()[1].isdigit()
+    assert any("--- OUTPUT OF YOUR CODE ---\npoints" in p for p in seen)
+    assert all(r["score"] == 1.0 for r in rows if key[r["id"]]["template"] != "law_formula")
+
+
+def test_code_runs_are_limited_and_isolated(tmp_path):
+    import numpy as np
+    x, y = np.arange(3.0), np.arange(3.0) * 2
+    ok = ms.execute("print(float(y.sum()))", x, y)
+    assert ok == {"output": "6.0", "status": "ok"}
+    err = ms.execute("raise ValueError('boom')", x, y)
+    assert err["status"] == "error" and "ValueError: boom" in err["output"]
+    slow = ms.execute("while True:\n    pass", x, y, timeout=2)
+    assert slow["status"] == "timeout" and "TIMEOUT" in slow["output"]
+    big = ms.execute("print('a' * 10000)", x, y, chars=100)
+    assert big["output"].endswith("(cut at 100 characters)")
+    cwd = ms.execute("import os; print(sorted(os.listdir('.')))", x, y)
+    assert cwd["output"] == "['x.npy', 'y.npy']"  # a fresh folder holding only the data
+    assert ms.extract_code("text\n```python\nprint(1)\n```\nmore") == "print(1)\n"
+    assert ms.extract_code("no code here") is None

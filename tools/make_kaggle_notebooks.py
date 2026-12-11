@@ -349,8 +349,9 @@ What it does (`tools/model_study.py`, `docs/reproduce/model_study.md` in scidata
 1. Builds the release of example 13 once, with secret seeds and a fresh twin that is never published
    (or takes `study/` from an attached earlier output of this notebook).
 2. Serves one model per T4 with vLLM and asks each the same questions under four conditions:
-   `blind` (the question alone), `data` (with the measurements), `twin` (the unpublished twin) and
-   `agent` (the interactive environment, 24 episodes with counterfactual laws).
+   `blind` (the question alone), `data` (with the measurements), `tool` (the measurements as arrays and
+   a Python interpreter; the model's code runs here, in this disposable session), `twin` (the
+   unpublished twin) and `agent` (the interactive environment, 24 episodes with counterfactual laws).
 3. Writes `study/report.md` and `study/report.json`: accuracy per template with 95 % intervals over
    runs, the data-minus-blind difference, the twin gap (null by construction) and the agent's
    process flags.
@@ -363,7 +364,7 @@ a session ends early, attach its output to the next session and run again; nothi
 SDS_COMMIT = "main"      # scidatasim commit; pin it for the paper (the commit is recorded in the report)
 MODELS = ["Qwen/Qwen3-4B-Instruct-2507", "microsoft/Phi-4-mini-instruct"]   # one per T4
 REVISIONS = {}           # model -> Hugging Face commit; missing: today's (recorded in study/models/*/model.json)
-CONDITIONS = ["blind", "data", "twin", "agent"]
+CONDITIONS = ["blind", "data", "tool", "twin", "agent"]   # tool: the model runs Python on the data
 EPISODES = 24            # agent episodes per model (seeds 1000 ... 1023, the same for every model)
 PER_GPU = 8              # processes per GPU (the server batches their calls); the shards: --shard i/PER_GPU
 NUM_CTX = 16384          # vLLM --max-model-len
@@ -436,7 +437,8 @@ for gpu, (model, url) in enumerate(zip(MODELS, urls)):
                "--backend", "openai", "--openai-url", url, "--weights-revision", REVISIONS[model], "--note", note,
                "--conditions", *CONDITIONS, "--episodes", str(EPISODES if not LIMIT else 2),
                "--max-tokens", str(MAX_TOKENS), "--temperature", str(TEMPERATURE), "--shard", f"{i}/{PER_GPU}",
-               "--verbose"] + (["--limit", str(LIMIT)] if LIMIT else [])
+               "--verbose"] + (["--limit", str(LIMIT)] if LIMIT else []) \
+              + (["--allow-code-execution"] if "tool" in CONDITIONS else [])  # a disposable Kaggle machine
         procs.append(subprocess.Popen(cmd, stdout=open(f"{OUT}/logs/{gpu}-shard-{i}.log", "w"),
                                       stderr=subprocess.STDOUT))
 
