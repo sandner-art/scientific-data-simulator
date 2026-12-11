@@ -2,6 +2,10 @@
 
 Versions 0.2–0.6 were development steps; they were first released together in 0.7.0.
 
+## Unreleased (0.9.0.dev0)
+
+- Development toward 0.9.0. CITATION.cff and the README cite 0.8.0 until its version DOI is added.
+
 ## 0.8.0 (2026-12-09)
 
 Science packs checked against open data, a pre-registration carried through a real data release, and the testbed's instruments run on two benchmarks from other groups and on real language models.
