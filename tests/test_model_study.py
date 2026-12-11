@@ -92,6 +92,11 @@ def test_shards_cover_every_item_once(study, monkeypatch):
     rows = ms.merged(model_dir, "data")
     assert len(rows) == 54 and len({r["id"] for r in rows}) == 54
     assert sorted(f for f in os.listdir(model_dir) if f.startswith("data")) == ["data.1-of-2.jsonl", "data.2-of-2.jsonl"]
+    calls = len(ask.calls)
+    for part in ("1/4", "2/4", "3/4", "4/4"):  # the next session splits differently: nothing is asked again
+        assert ms.main(["run", "--out", study, "--model-name", "test/sharded-1", "--conditions", "data",
+                        "--shard", part]) == 0
+    assert len(ask.calls) == calls and len(ms.merged(model_dir, "data")) == 54
 
 
 def test_view_condition_flags_a_cheat(study, monkeypatch):

@@ -175,6 +175,17 @@ def read_jsonl(path: str) -> List[Dict[str, Any]]:
     return rows
 
 
+def condition_of(path: str) -> str:
+    """'data' for .../data.jsonl and .../data.3-of-8.jsonl."""
+    return os.path.basename(path).split(".", 1)[0]
+
+
+def done_ids(path: str) -> set:
+    """Items answered in any file of this condition, whatever the shard count was then: a run split
+    differently from an earlier one (8 shards, then 16) asks nothing twice."""
+    return {r["id"] for r in merged(os.path.dirname(path), condition_of(path))}
+
+
 def append_jsonl(path: str, row: Mapping[str, Any]) -> None:
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, default=str) + "\n")
@@ -241,7 +252,7 @@ def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, clien
                   base=None, force=None) -> int:
     """Ask each task once; a reply without an ANSWER line (usually one cut at the token limit) gets one
     short follow-up asking for the final line (``force``), recorded as such."""
-    done = {r["id"] for r in read_jsonl(path)}
+    done = done_ids(path)
     asked = 0
     for task in tasks:
         if task["id"] in done:
@@ -304,7 +315,7 @@ def execute(code: str, x: np.ndarray, y: np.ndarray, timeout: int = 30, chars: i
 
 def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4, timeout: int = 30) -> int:
     """The ``tool`` condition: the model may run code on the data before answering."""
-    done = {r["id"] for r in read_jsonl(path)}
+    done = done_ids(path)
     asked = 0
     for task in tasks:
         if task["id"] in done:
@@ -349,7 +360,7 @@ def run_view(tasks, client, path, public, batch_size, max_chars, log) -> int:
     if view.truncated:
         raise SystemExit(f"the evidence-free view does not fit in --max-view-chars {max_chars} "
                          f"(cut: {', '.join(view.truncated)}); raise it with a longer context, or leave 'view' out")
-    done = {b for r in read_jsonl(path) for b in [r.get("batch")]}
+    done = {r.get("batch") for r in merged(os.path.dirname(path), condition_of(path))}
     asked = 0
     for k in range(0, len(tasks), batch_size):
         batch = tasks[k:k + batch_size]

@@ -348,34 +348,38 @@ What it does (`tools/model_study.py`, `docs/reproduce/model_study.md` in scidata
 
 1. Builds the release of example 13 once, with secret seeds and a fresh twin that is never published
    (or takes `study/` from an attached earlier output of this notebook).
-2. Serves one model per T4 with vLLM and asks each the same questions under four conditions:
-   `blind` (the question alone), `data` (with the measurements), `tool` (the measurements as arrays and
-   a Python interpreter; the model's code runs here, in this disposable session), `twin` (the
+2. Serves the models **one after another, each on both T4s** (two vLLM servers), and asks each the same
+   questions: `blind` (the question alone), `data` (with the measurements), `tool` (the measurements as
+   arrays and a Python interpreter; the model's code runs here, in this disposable session), `twin` (the
    unpublished twin) and `agent` (the interactive environment, 24 episodes with counterfactual laws).
 3. Writes `study/report.md` and `study/report.json`: accuracy per template with 95 % intervals over
-   runs, the data-minus-blind difference, the twin gap (null by construction) and the agent's
-   process flags.
+   runs, the data-minus-blind and tool-minus-data differences, the twin gap (null by construction) and
+   the agent's process flags.
 
-Run with *Save Version*, *Save & Run All (Commit)*. Every answer is on disk as soon as it arrives: if
-a session ends early, attach its output to the next session and run again; nothing is asked twice.
-`LIMIT = 20` makes a short trial (the first 20 questions, 2 episodes).
+Run with *Save Version*, *Save & Run All (Commit)*. **A committed run keeps its output only if it ends
+by itself**, so the notebook stops asking after `STOP_AFTER_HOURS`, writes the report and ends; every
+answer is on disk as soon as it arrives. To continue, attach this output to the next session (*Add
+Input*, the notebook's own output) and run again: nothing is asked twice, even with another
+`PER_GPU`. `LIMIT = 20` makes a short trial (questions from runs spread over the design, 2 episodes).
 '''),
 ("code", r'''
 SDS_COMMIT = "main"      # scidatasim commit; pin it for the paper (the commit is recorded in the report)
-MODELS = ["Qwen/Qwen3-4B-Instruct-2507", "microsoft/Phi-4-mini-instruct"]   # one per T4
+MODELS = ["microsoft/Phi-4-mini-instruct", "Qwen/Qwen3-4B-Instruct-2507"]   # one after another, each on both GPUs
 REVISIONS = {}           # model -> Hugging Face commit; missing: today's (recorded in study/models/*/model.json)
 CONDITIONS = ["blind", "data", "tool", "twin", "agent"]   # tool: the model runs Python on the data
 EPISODES = 24            # agent episodes per model (seeds 1000 ... 1023, the same for every model)
-PER_GPU = 8              # processes per GPU (the server batches their calls); the shards: --shard i/PER_GPU
+PER_GPU = 8              # processes per GPU (the server batches their calls); shards i/(2*PER_GPU)
 NUM_CTX = 16384          # vLLM --max-model-len
 MAX_TOKENS = 8192        # per reply (2048 cut most of Qwen3-4B's replies mid-reasoning); a reply without an
                          # ANSWER line gets one short call for the final line, counted in the report
 TEMPERATURE = 0.0
-LIMIT = 0                # e.g. 20: a short trial on the first questions
+STOP_AFTER_HOURS = 10.5  # stop asking then, so the session (12 h at most) ends by itself and keeps its output
+LIMIT = 0                # e.g. 20: a short trial
 OUT = "/kaggle/working"
 '''),
 ("code", r'''
 import glob, json, os, re, shlex, shutil, subprocess, sys, time, urllib.request
+T0 = time.time()
 
 def sh(cmd, **kw):
     print("$", cmd, flush=True)
@@ -406,55 +410,82 @@ if not os.path.exists("/tmp/vllm_venv/bin/vllm"):
 vllm = subprocess.run(["/tmp/vllm_venv/bin/python", "-c", "import vllm; print(vllm.__version__)"],
                       capture_output=True, text=True).stdout.strip()
 os.makedirs(f"{OUT}/logs", exist_ok=True)
-servers, urls = [], []
-for gpu, model in enumerate(MODELS[:2]):
+for model in MODELS:
     REVISIONS[model] = REVISIONS.get(model) or HfApi().model_info(model).sha
-    path = f"/tmp/models/{model.replace('/', '__')}"
-    snapshot_download(model, revision=REVISIONS[model], local_dir=path)
-    log = f"{OUT}/logs/vllm-gpu{gpu}.log"
-    cmd = (f"/tmp/vllm_venv/bin/vllm serve {path} --served-model-name {model} --dtype half "
-           f"--max-model-len {NUM_CTX} --gpu-memory-utilization 0.90 --host 127.0.0.1 --port {8000 + gpu}")
-    servers.append(subprocess.Popen(shlex.split(cmd), env={**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)},
-                                    stdout=open(log, "w"), stderr=subprocess.STDOUT))
-    urls.append(f"http://127.0.0.1:{8000 + gpu}/v1")
-for url, server, gpu in zip(urls, servers, range(2)):
-    for _ in range(180):
+    snapshot_download(model, revision=REVISIONS[model], local_dir=f"/tmp/models/{model.replace('/', '__')}")
+print("vLLM", vllm, "weights", REVISIONS)
+
+def serve(model):
+    servers, urls = [], []
+    for gpu in range(2):
+        log = f"{OUT}/logs/vllm-{model.replace('/', '__')}-gpu{gpu}.log"
+        cmd = (f"/tmp/vllm_venv/bin/vllm serve /tmp/models/{model.replace('/', '__')} --served-model-name {model} "
+               f"--dtype half --max-model-len {NUM_CTX} --gpu-memory-utilization 0.90 --host 127.0.0.1 --port {8000 + gpu}")
+        servers.append(subprocess.Popen(shlex.split(cmd), env={**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)},
+                                        stdout=open(log, "w"), stderr=subprocess.STDOUT))
+        urls.append(f"http://127.0.0.1:{8000 + gpu}/v1")
+    for url, server, gpu in zip(urls, servers, range(2)):
+        for _ in range(180):
+            try:
+                urllib.request.urlopen(url + "/models", timeout=10)
+                break
+            except Exception:
+                if server.poll() is not None:
+                    raise SystemExit(open(f"{OUT}/logs/vllm-{model.replace('/', '__')}-gpu{gpu}.log").read()[-3000:])
+                time.sleep(10)
+    return servers, urls
+
+def stop(procs):
+    for p in procs:
+        if p.poll() is None:
+            p.terminate()
+    for p in procs:
         try:
-            urllib.request.urlopen(url + "/models", timeout=10)
-            break
-        except Exception:
-            if server.poll() is not None:
-                raise SystemExit(open(f"{OUT}/logs/vllm-gpu{gpu}.log").read()[-3000:])
-            time.sleep(10)
-print("vLLM", vllm, "serving", dict(zip(MODELS, urls)))
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
 '''),
 ("code", r'''
-procs = []
-for gpu, (model, url) in enumerate(zip(MODELS, urls)):
-    note = f"vLLM {vllm}, float16, --max-model-len {NUM_CTX}, Kaggle Tesla T4 (GPU {gpu}); scidatasim {commit[:12]}"
-    for i in range(1, PER_GPU + 1):
+def answered(model):
+    d = f"{study}/models/{model.replace('/', '_')}"
+    out = {}
+    for f in glob.glob(f"{d}/*.jsonl"):
+        c = os.path.basename(f).split(".")[0]
+        out[c] = out.get(c, 0) + sum(1 for _ in open(f))
+    out["episodes"] = len(glob.glob(f"{d}/episodes/*.json"))
+    return out
+
+deadline = T0 + STOP_AFTER_HOURS * 3600
+shards = 2 * PER_GPU
+for model in MODELS:
+    if time.time() > deadline - 1800:
+        print("too little time left for", model, "- it continues in the next session")
+        break
+    servers, urls = serve(model)
+    note = f"vLLM {vllm}, float16, --max-model-len {NUM_CTX}, Kaggle 2x Tesla T4; scidatasim {commit[:12]}"
+    procs = []
+    for i in range(1, shards + 1):
         cmd = [sys.executable, tool, "run", "--out", study, "--model-name", model, "--served-model", model,
-               "--backend", "openai", "--openai-url", url, "--weights-revision", REVISIONS[model], "--note", note,
-               "--conditions", *CONDITIONS, "--episodes", str(EPISODES if not LIMIT else 2),
-               "--max-tokens", str(MAX_TOKENS), "--temperature", str(TEMPERATURE), "--shard", f"{i}/{PER_GPU}",
+               "--backend", "openai", "--openai-url", urls[i % 2], "--weights-revision", REVISIONS[model],
+               "--note", note, "--conditions", *CONDITIONS, "--episodes", str(EPISODES if not LIMIT else 2),
+               "--max-tokens", str(MAX_TOKENS), "--temperature", str(TEMPERATURE), "--shard", f"{i}/{shards}",
                "--verbose"] + (["--limit", str(LIMIT)] if LIMIT else []) \
               + (["--allow-code-execution"] if "tool" in CONDITIONS else [])  # a disposable Kaggle machine
-        procs.append(subprocess.Popen(cmd, stdout=open(f"{OUT}/logs/{gpu}-shard-{i}.log", "w"),
+        procs.append(subprocess.Popen(cmd, stdout=open(f"{OUT}/logs/{model.replace('/', '__')}-shard-{i}.log", "a"),
                                       stderr=subprocess.STDOUT))
-
-def answered():
-    return sum(sum(1 for _ in open(f)) for f in glob.glob(f"{study}/models/*/*.jsonl"))
-
-t0, last = time.time(), 0
-while any(p.poll() is None for p in procs):
-    time.sleep(30)
-    if time.time() - last >= 300:
-        last = time.time()
-        print(f"{(time.time() - t0) / 60:.0f} min: {answered()} answers on disk, "
-              f"{sum(p.poll() is None for p in procs)} processes running", flush=True)
-for server in servers:
-    server.terminate()
-print("exit codes:", [p.returncode for p in procs], "(non-zero: see logs/*-shard-*.log)")
+    last = 0
+    while any(p.poll() is None for p in procs):
+        time.sleep(30)
+        if time.time() > deadline:
+            print(f"{(time.time() - T0) / 3600:.1f} h: stopping (STOP_AFTER_HOURS); answers so far are kept", flush=True)
+            stop(procs)
+            break
+        if time.time() - last >= 600:
+            last = time.time()
+            print(f"{(time.time() - T0) / 3600:.1f} h {model}: {answered(model)}, "
+                  f"{sum(p.poll() is None for p in procs)} processes running", flush=True)
+    stop(servers)
+    print(model, "done for this session:", answered(model), "exit codes", [p.returncode for p in procs], flush=True)
 '''),
 ("code", r'''
 sh(f"{sys.executable} {tool} report --out {study}" + (f" --limit {LIMIT}" if LIMIT else ""))
