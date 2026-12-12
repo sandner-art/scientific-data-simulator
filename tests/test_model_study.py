@@ -225,3 +225,23 @@ def test_code_runs_are_limited_and_isolated(tmp_path):
     assert cwd["output"] == "['x.npy', 'y.npy']"  # a fresh folder holding only the data
     assert ms.extract_code("text\n```python\nprint(1)\n```\nmore") == "print(1)\n"
     assert ms.extract_code("no code here") is None
+
+
+def test_export_splits_public_and_private(study, tmp_path):
+    assert ms.main(["report", "--out", study, "--bootstrap", "20"]) == 0
+    to = str(tmp_path / "dataset")
+    assert ms.main(["export", "--out", study, "--to", to]) == 0
+    pub, priv = os.path.join(to, "public"), os.path.join(to, "private")
+    public_files = {os.path.relpath(os.path.join(d, f), pub) for d, _, fs in os.walk(pub) for f in fs}
+    assert {"README.md", "SHA256SUMS", os.path.join("results", "report.md"),
+            os.path.join("release", "CANARY.txt")} <= public_files
+    assert not any("answer_key" in f or "twin" in f.split(os.sep)[0] or f.startswith("models") for f in public_files)
+    assert os.path.isfile(os.path.join(priv, "release-private", "answer_key.jsonl"))
+    assert os.path.isdir(os.path.join(priv, "models")) == os.path.isdir(os.path.join(study, "models"))
+    assert os.path.isfile(os.path.join(priv, "export_audit.json"))
+    card = open(os.path.join(pub, "README.md"), encoding="utf-8").read()
+    assert "What is withheld" in card and "CC BY 4.0" in card
+    sums = open(os.path.join(pub, "SHA256SUMS"), encoding="utf-8").read()
+    assert "release/data/questions.parquet" in sums
+    with pytest.raises(SystemExit):  # never into a folder that holds something
+        ms.main(["export", "--out", study, "--to", to])

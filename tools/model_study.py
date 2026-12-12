@@ -10,6 +10,7 @@ Python function, and reports it against the reference solvers of example 13.
     python tools/model_study.py run    --out study --model-name Qwen/Qwen3-4B-Instruct-2507 \\
         --backend openai --openai-url http://127.0.0.1:8000/v1 --conditions blind data twin agent
     python tools/model_study.py report --out study
+    python tools/model_study.py export --out study --to dataset   # public/ to publish, private/ to archive
 
 Conditions (every model gets the same items, so models and conditions are paired):
 
@@ -710,6 +711,122 @@ def markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------- export
+def _sha256(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _checksums(root: str) -> None:
+    rows = []
+    for dirpath, _, files in os.walk(root):
+        for name in sorted(files):
+            path = os.path.join(dirpath, name)
+            if os.path.abspath(path) != os.path.abspath(os.path.join(root, "SHA256SUMS")):
+                rows.append(f"{_sha256(path)}  {os.path.relpath(path, root).replace(os.sep, '/')}")
+    with open(os.path.join(root, "SHA256SUMS"), "w", encoding="utf-8") as f:
+        f.write("\n".join(sorted(rows, key=lambda r: r.split("  ", 1)[1])) + "\n")
+
+
+def _models_md(report: Mapping[str, Any]) -> str:
+    lines = []
+    for m in report.get("models", {}).values():
+        rev = f" (weights `{m['weights_revision']}`)" if m.get("weights_revision") else ""
+        lines.append(f"- {m['model']}{rev}; settings `{json.dumps(m.get('settings') or {})}`"
+                     + (f"; {m['note']}" if m.get("note") else ""))
+    return "\n".join(lines) or "- (no model answers yet)"
+
+
+def cmd_export(args) -> int:
+    """Split a finished study into ``public/`` (to publish now) and ``private/`` (to archive with
+    restricted access until the release is retired), each with a card and checksums. The public
+    part is audited for leaks against the private runs and must share no file with the private one."""
+    import shutil
+    from scidatasim.audit import audit_export
+    p = paths(args.out)
+    for need in (p["public"], p["key"], os.path.join(args.out, "report.json")):
+        if not os.path.exists(need):
+            raise SystemExit(f"missing {need}: build, run and report first")
+    if os.path.exists(args.to) and os.listdir(args.to):
+        raise SystemExit(f"{args.to} is not empty")
+    report = json.load(open(os.path.join(args.out, "report.json"), encoding="utf-8"))
+    study = report.get("release") or {}
+    pub, priv = os.path.join(args.to, "public"), os.path.join(args.to, "private")
+    shutil.copytree(p["public"], os.path.join(pub, "release"))
+    os.makedirs(os.path.join(pub, "results"))
+    for name in ("report.md", "report.json"):
+        shutil.copy2(os.path.join(args.out, name), os.path.join(pub, "results", name))
+    shutil.copytree(p["private"], os.path.join(priv, "release-private"))
+    if os.path.isdir(p["models"]):
+        shutil.copytree(p["models"], os.path.join(priv, "models"))
+    for name in ("study.json", "report.md", "report.json"):
+        if os.path.exists(os.path.join(args.out, name)):
+            shutil.copy2(os.path.join(args.out, name), os.path.join(priv, name))
+    made = (f"Built {study.get('built', '?')} with scidatasim {study.get('scidatasim', '?')}: "
+            f"{report.get('runs')} runs, {report.get('items')} questions, SNR "
+            f"{', '.join(f'{x:g}' for x in study.get('snr_db', []))} dB, {study.get('replicates')} replicate(s).")
+    title = args.title or "Real language models on a hidden-law discovery release (scidatasim model study)"
+    with open(os.path.join(pub, "README.md"), "w", encoding="utf-8") as f:
+        f.write(f"""# {title}
+
+A synthetic law-discovery release made by [Scientific Data Simulator](https://github.com/sandner-art/scientific-data-simulator) (`tools/model_study.py`), and the results of language models asked about it with and without the data, with a Python interpreter, and as agents. {made}
+
+## Contents
+
+- `release/`: the public release (data, figures, questions; answers withheld), with its own dataset card, Croissant metadata, a canary string (`CANARY.txt`) and checksums. Its leak audit passed.
+- `results/report.md`, `results/report.json`: accuracy per question template with 95 % intervals over runs, the differences between conditions, the twin gap and the agents' process flags (`docs/reproduce/model_study.md` explains every column).
+
+## Models
+
+{_models_md(report)}
+
+## What is withheld, and why
+
+The answer key, the seeds, a fresh twin of the release that was never published, and the models' raw answers are archived separately with restricted access. As long as they are withheld the release remains a test: a model suspected of having been trained on it can be checked by answering both the release and the twin (a gap shows exposure). They will be published when the release is retired. Researchers who need them now can ask the author.
+
+## Licence and citation
+
+Data: CC BY 4.0. Model outputs in the results come from models under their own licences (see the model cards). Cite the dataset's DOI and scidatasim (`CITATION.cff` in its repository).
+""")
+    with open(os.path.join(priv, "README.md"), "w", encoding="utf-8") as f:
+        f.write(f"""# {title}: withheld part (restricted access)
+
+The answer key, seeds and canary (`release-private/release.json`), the release's fresh twin (`release-private/twin/`), the leak audit, and every model answer, call log and agent episode (`models/`). {made}
+
+Do not publish until the public release is retired: these files contain the answers, and the twin is what makes later contamination tests possible. Reproduce the report with `python tools/model_study.py report --out <a folder holding release/ = release-private's parent layout>` or check single items against `release-private/answer_key.jsonl`.
+
+## Models
+
+{_models_md(report)}
+""")
+    # the public figures and tables are made from the private runs, so those are shared by design;
+    # what must not reach public/ is anything that exists only to be withheld
+    public_hashes = {}
+    for dirpath, _, files in os.walk(pub):
+        for name in files:
+            public_hashes[_sha256(os.path.join(dirpath, name))] = os.path.relpath(os.path.join(dirpath, name), pub)
+    withheld = [os.path.join(priv, "release-private", n) for n in ("answer_key.jsonl", "release.json", "audit.json")]
+    for sub_dir in (os.path.join(priv, "release-private", "twin"), os.path.join(priv, "models")):
+        for dirpath, _, files in os.walk(sub_dir):
+            withheld += [os.path.join(dirpath, n) for n in files]
+    shared = sorted(public_hashes[h] for h in {_sha256(f) for f in withheld if os.path.isfile(f)} if h in public_hashes)
+    audit = audit_export(pub, private=p["runs"])
+    with open(os.path.join(priv, "export_audit.json"), "w", encoding="utf-8") as f:
+        json.dump(audit.to_dict(), f, indent=2, default=str)
+    if shared or not audit.ok:
+        shutil.rmtree(os.path.join(args.to, "public"))
+        raise SystemExit("export refused: " + (f"public files also in the private part: {shared}; " if shared else "")
+                         + ("" if audit.ok else "the leak audit of public/ failed (private/export_audit.json)"))
+    _checksums(pub)
+    _checksums(priv)
+    print(f"public:  {pub} (publish; leak audit PASS)\nprivate: {priv} (archive with restricted access)")
+    return 0
+
+
 # ---------------------------------------------------------------------------- cli
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -763,6 +880,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     q.add_argument("--bootstrap", type=int, default=2000)
     q.add_argument("--limit", type=int, default=0, help="only the first N questions (as in a trial run)")
     q.set_defaults(func=cmd_report)
+
+    e = sub.add_parser("export", help="split the study into public/ (to publish) and private/ (to archive)")
+    e.add_argument("--out", required=True)
+    e.add_argument("--to", required=True, help="an empty or new folder")
+    e.add_argument("--title", default=None)
+    e.set_defaults(func=cmd_export)
 
     args = parser.parse_args(argv)
     return args.func(args)

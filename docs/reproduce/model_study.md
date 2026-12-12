@@ -83,3 +83,22 @@ instead of a server; `--api-key-env NAME` reads a key from the environment and n
   test, not the model, is off.
 - `matches_textbook` applies only to episodes whose counterfactual law differs from its textbook
   form by more than the tolerance; the table gives how many episodes that was.
+
+## Publishing the study
+
+```bash
+python tools/model_study.py export --out study --to dataset
+```
+
+splits a finished study into two folders, each with a card (`README.md`) and `SHA256SUMS`:
+
+- `dataset/public/`: the release as published (data, figures, questions, its own card, Croissant
+  metadata, canary) and the results (`report.md`, `report.json`). Publish it now, for example on
+  Zenodo (DOI) and the Hugging Face Hub.
+- `dataset/private/`: the answer key, seeds and canary, the never-published twin, the leak audit,
+  and every model answer, call log and agent episode. Archive it with restricted access (a Zenodo
+  record with restricted files) and publish it only when the release is retired: while it is
+  withheld the release stays a test, and the twin can show whether a later model was trained on it.
+
+The export runs the leak audit on `public/` against the private runs and refuses if any withheld
+file (key, seeds, twin, model answers) appears in `public/`.
