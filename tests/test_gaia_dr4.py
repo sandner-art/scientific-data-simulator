@@ -237,3 +237,68 @@ def test_failed_archive_job_reports_the_archive_message():
 
     with pytest.raises(RuntimeError, match="Query execution timeout"):
         dr4._table(Job())
+
+
+def test_interrupted_batches_are_fetched_again(tmp_path):
+    record = dr4.load_record(RECORD)
+    archive = FakeArchive()
+    out = str(tmp_path / "data")
+    logs = []
+    fetch = dr4.Fetch(archive, record, out, per_bin=3, batch=4, log=logs.append)
+    fetch.run()
+    files = sorted(f for f in os.listdir(out) if f.startswith("epoch_astrometry_"))
+    assert len(files) >= 3 and not [f for f in os.listdir(out) if f.endswith(".part")]
+    def members(f):
+        with zipfile.ZipFile(os.path.join(out, f)) as z:
+            return {n: z.read(n) for n in z.namelist()}
+    good = {f: members(f) for f in files}
+    # a reset cut one batch short, another finished after the manifest was last written
+    raw = open(os.path.join(out, files[0]), "rb").read()
+    with open(os.path.join(out, files[0]), "wb") as f:
+        f.write(raw[:100])
+    manifest = json.load(open(os.path.join(out, "manifest.json"), encoding="utf-8"))
+    del manifest["files"][files[1]]
+    json.dump(manifest, open(os.path.join(out, "manifest.json"), "w", encoding="utf-8"))
+    open(os.path.join(out, files[2] + ".part"), "wb").write(b"half")
+    n_calls = len(archive.queries)
+    logs.clear()
+    again = dr4.Fetch(archive, record, out, per_bin=3, batch=4, log=logs.append).run()
+    assert len(archive.queries) == n_calls  # no query repeated
+    assert sum("fetching it again" in line for line in logs) == 2
+    assert not [f for f in os.listdir(out) if f.endswith(".part")]
+    for f in files:
+        assert members(f) == good[f] and again["files"][f] == dr4.sha256_path(
+            os.path.join(out, f))
+
+
+def test_d9_a_source_the_archive_fails_on_is_left_out_and_retried(tmp_path):
+    record = dr4.load_record(RECORD)
+
+    class Flaky(FakeArchive):
+        bad, down = set(), False
+
+        def load_data(self, ids, **kw):
+            if self.down or self.bad & set(ids):
+                raise ConnectionError("Remote end closed connection without response")
+            return super().load_data(ids, **kw)
+
+    archive, out = Flaky(), str(tmp_path / "data")
+    fetch = lambda: dr4.Fetch(archive, record, out, per_bin=3, batch=4, log=lambda m: None).run()  # noqa: E731
+    archive.down = True  # the archive is failing: every source of the first batch fails, the run stops
+    with pytest.raises(ConnectionError):
+        fetch()
+    assert not os.path.exists(os.path.join(out, "epoch_astrometry_000.zip"))
+    ids = sorted(set(int(i) for i in pd.read_csv(os.path.join(out, "sample.csv"))["source_id"]))
+    archive.down, archive.bad = False, {ids[1]}  # one source the archive cannot serve
+    manifest = fetch()
+    assert manifest["failed_sources"][str(ids[1])]["batch"] == "epoch_astrometry_000.zip"
+    assert manifest["split_batches"]["epoch_astrometry_000.zip"]["fetched"] == [ids[0], ids[2], ids[3]]
+    first = read_epoch_astrometry(os.path.join(out, "epoch_astrometry_000.zip"))
+    assert sorted(set(first["source_id"])) == [ids[0], ids[2], ids[3]]
+    assert not [f for f in os.listdir(out) if ".part" in f]
+    archive.bad = set()  # the archive serves it later: the next run recovers it into its own zip
+    manifest = fetch()
+    assert not manifest["failed_sources"] and str(ids[1]) in manifest["recovered_sources"]
+    retry = os.path.join(out, f"epoch_astrometry_retry_{ids[1]}.zip")
+    assert set(read_epoch_astrometry(retry)["source_id"]) == {ids[1]}
+    assert manifest["files"][os.path.basename(retry)] == dr4.sha256_path(retry)
