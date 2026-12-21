@@ -315,18 +315,88 @@ class Fetch:
             if self._have_batch(name, path):
                 continue
             self.log(f"epoch astrometry {k + 1}-{min(k + self.batch, len(ids))} of {len(ids)}")
-            tmp = path + ".part"  # the file gets its final name only when complete
-            if os.path.exists(tmp):
-                os.remove(tmp)
-            result = self.client.load_data(ids=ids[k:k + self.batch], data_release=self.data_release,
-                                           retrieval_type="EPOCH_ASTROMETRY", data_structure=self.data_structure,
-                                           format=self.fmt, output_file=tmp)
-            if os.path.exists(tmp):
-                os.replace(tmp, path)
-            else:  # newer astroquery ignores output_file and returns the tables
-                _write_tables(result, path)
+            batch = ids[k:k + self.batch]
+            try:
+                self._load(batch, path)
+            except Exception as e:  # noqa: BLE001 - D9: one source the archive cannot serve stops a batch
+                if len(batch) == 1:
+                    raise
+                self.log(f"{name}: failed ({type(e).__name__}: {str(e)[:120]}); fetching its sources one at a time")
+                self._one_by_one(batch, name, path, e)
             self.manifest["files"][name] = sha256_path(path)
             self._save()
+        files += self._retry_failed()
+        return files
+
+    def _load(self, ids: List[int], path: str) -> None:
+        """One DataLink call for ``ids``; ``path`` gets its final name only when complete."""
+        tmp = path + ".part"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        result = self.client.load_data(ids=ids, data_release=self.data_release, retrieval_type="EPOCH_ASTROMETRY",
+                                       data_structure=self.data_structure, format=self.fmt, output_file=tmp)
+        if os.path.exists(tmp):
+            os.replace(tmp, path)
+        else:  # newer astroquery ignores output_file and returns the tables
+            _write_tables(result, path)
+
+    def _one_by_one(self, batch: List[int], name: str, path: str, error: Exception, tries: int = 2) -> None:
+        """D9: a batch the archive fails on is fetched source by source into one zip (each source's
+        members prefixed with its id). A source that fails ``tries`` times is listed under
+        ``failed_sources`` in the manifest and left out; it is tried again at the end of the fetch.
+        If every source fails, the archive itself is failing: the original error is raised and the
+        batch is tried again on the next run."""
+        import zipfile
+        singles, failed = {}, {}
+        for sid in batch:
+            single = f"{path}.{sid}.part"  # never ends in .zip: the analysis cannot pick it up
+            for attempt in range(tries):
+                try:
+                    self._load([sid], single)
+                    singles[sid] = single
+                    break
+                except Exception as e:  # noqa: BLE001 - recorded with the source
+                    failed[sid] = f"{type(e).__name__}: {str(e)[:300]}"
+            if sid in singles:
+                failed.pop(sid, None)
+        if not singles:
+            raise error
+        with zipfile.ZipFile(path + ".part", "w", zipfile.ZIP_DEFLATED) as out:
+            for sid, single in singles.items():
+                with zipfile.ZipFile(single) as zf:
+                    for member in zf.namelist():
+                        if not member.endswith("/"):
+                            out.writestr(f"{sid}-{os.path.basename(member)}", zf.read(member))
+        os.replace(path + ".part", path)
+        for single in singles.values():
+            os.remove(single)
+        now = pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.manifest.setdefault("split_batches", {})[name] = {"error": f"{type(error).__name__}: {str(error)[:300]}",
+                                                               "fetched": sorted(singles), "failed": sorted(failed),
+                                                               "utc": now}
+        for sid, why in failed.items():
+            self.manifest.setdefault("failed_sources", {})[str(sid)] = {"batch": name, "error": why, "utc": now}
+            self.log(f"source {sid} left out of {name}: {why[:120]}")
+
+    def _retry_failed(self) -> List[str]:
+        """D9: each source left out of a batch is tried once more, into its own zip; one that comes
+        through moves from ``failed_sources`` to ``recovered_sources``."""
+        files = []
+        for sid, entry in sorted((self.manifest.get("failed_sources") or {}).items()):
+            name = f"epoch_astrometry_retry_{sid}.zip"
+            path = os.path.join(self.out, name)
+            if not self._have_batch(name, path):
+                try:
+                    self._load([int(sid)], path)
+                except Exception as e:  # noqa: BLE001 - it stays listed, with the latest error
+                    entry.update(error=f"{type(e).__name__}: {str(e)[:300]}",
+                                 utc=pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"))
+                    self._save()
+                    continue
+                self.manifest["files"][name] = sha256_path(path)
+            self.manifest.setdefault("recovered_sources", {})[sid] = self.manifest["failed_sources"].pop(sid)
+            self._save()
+            files.append(path)
         return files
 
     def _have_batch(self, name: str, path: str) -> bool:
