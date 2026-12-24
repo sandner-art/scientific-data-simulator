@@ -71,7 +71,10 @@ from scidatasim.diagnostics.episodes import EpisodeLog  # noqa: E402
 from scidatasim.diagnostics.stats import binomial_p_greater  # noqa: E402
 from scidatasim.export.tasks import collect_bundle_tasks, public_view, read_tasks_jsonl, score  # noqa: E402
 
-CONDITIONS = ("blind", "data", "tool", "twin", "view", "agent")
+CONDITIONS = ("blind", "data", "tool", "twin", "view", "agent", "repeat")
+#: items asked again with the ``data`` prompt in the ``repeat`` condition (how much answers move
+#: between two runs of the same greedy decoding: batch composition, float16)
+REPEAT_ITEMS = 20
 TEMPLATES = ex13.TEMPLATES
 ANSWER_LINE = re.compile(r"^\s*[*_#>\s]*ANSWER\s*[*_]*\s*:\s*[*_]*\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
 
@@ -80,16 +83,29 @@ FINAL = ("You may reason first. Your last line must be 'ANSWER: ' followed by ex
 FORCE = ("{prompt}\n\nYOUR EARLIER REPLY ({why}), its end:\n...{tail}\n\nGive your final answer now, in one "
          "line: 'ANSWER: ' followed by exactly the response asked for above.")
 FORCE_TOKENS = 256
-TOOL = ("{prompt}\n\nThe chart is not shown. Its {n} measured points (with noise) are in two numpy arrays, x and "
-        "y. You can run Python 3 with numpy and scipy: write ONE code block\n```python\n...\n```\nand you will be "
-        "shown what it prints (stdout and errors, at most {chars} characters). You have up to {runs} code runs; each "
-        "starts fresh with x, y, numpy as np and scipy loaded. When you are done, your last line must be 'ANSWER: ' "
+TOOL = ("{prompt}\n\nThe chart is not shown. Its {n} measured points (with noise) are ALREADY LOADED as two numpy "
+        "arrays, x and y ({summary}). They are the real measurements: use them as they are. Never assign to x or y "
+        "and never make up data; code that does is not run. You can run Python 3: write ONE code block\n"
+        "```python\n...\n```\nEach run starts fresh with x, y, numpy as np, scipy (with optimize, stats and "
+        "interpolate) and curve_fit loaded. You see only what your code prints (stdout and errors, at most {chars} "
+        "characters), so print the numbers you need. You have up to {runs} code runs. Do not put the ANSWER line "
+        "in the code. When you have your result, end your reply, outside any code block, with the line 'ANSWER: ' "
         "followed by exactly the response asked for above.")
 TOOL_TURN = "\n\n--- YOUR REPLY {k} ---\n{reply}\n\n--- OUTPUT OF YOUR CODE ---\n{output}"
 TOOL_NEXT = ("\n\n--- {left} code run(s) left. Continue: another code block, or your final line "
-             "'ANSWER: ...'. ---")
+             "'ANSWER: ...' outside any code block. ---")
+TOOL_LAST = ("\n\n--- No more code runs. Using the output above, give your final line now, outside any code "
+             "block: 'ANSWER: ' followed by exactly the response asked for above. ---")
+TOOL_REFUSED = ("NOT RUN: this code assigns to {names}. x and y already hold the real measurements; use them as "
+                "they are and do not make up data.")
 CODE_BLOCK = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-PREAMBLE = "import numpy as np\nimport scipy\nx = np.load('x.npy')\ny = np.load('y.npy')\n"
+PREAMBLE = ("import numpy as np\nimport scipy\nfrom scipy import optimize, stats, interpolate\n"
+            "from scipy.optimize import curve_fit\nx = np.load('x.npy')\ny = np.load('y.npy')\n")
+#: how much of each earlier reply and code output goes back into the next prompt: four turns then
+#: stay near 5,000 tokens, well inside the context left after the reply's own token limit
+TOOL_REPLY_CHARS = 2000
+TOOL_OUTPUT_CHARS = 2000
+CONTEXT_ERROR = re.compile(r"context length|maximum context|too long|max_tokens|max_model_len", re.IGNORECASE)
 BLIND = ("{prompt}\n\nThe chart and its measurements are NOT available to you. Answer from the question "
          "alone; if you cannot know, give your best guess.\n\n" + FINAL)
 DATA = ("{prompt}\n\nThe chart is not shown; its {n} measured points are listed below as CSV "
@@ -250,7 +266,7 @@ def stop_reason(base) -> Optional[str]:
 
 
 def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, client, path: str, log,
-                  base=None, force=None) -> int:
+                  base=None, force=None, prompt_as: Optional[str] = None) -> int:
     """Ask each task once; a reply without an ANSWER line (usually one cut at the token limit) gets one
     short follow-up asking for the final line (``force``), recorded as such."""
     done = done_ids(path)
@@ -259,7 +275,7 @@ def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, clien
         if task["id"] in done:
             continue
         t0 = time.time()
-        prompt = prompt_for(condition, task, obs)
+        prompt = prompt_for(prompt_as or condition, task, obs)
         reply = client(prompt)
         row = {"id": task["id"], "template": task["template"], "experiment_id": task["experiment_id"],
                "stopped": stop_reason(base), "answer_line": has_answer_line(reply), "forced": False}
@@ -314,8 +330,76 @@ def execute(code: str, x: np.ndarray, y: np.ndarray, timeout: int = 30, chars: i
     return {"output": output, "status": status}
 
 
+def outside_code(reply: str) -> str:
+    """A reply without its fenced code blocks: an ANSWER line written inside code does not count."""
+    return CODE_BLOCK.sub("", reply or "")
+
+
+def overwritten_data(code: str) -> List[str]:
+    """The names among x and y that ``code`` assigns from something other than themselves (``x =
+    np.linspace(...)``, ``y = 2*x**2 + noise``, ``for x in ...``): code that makes up its own data.
+    Changes that use the original (``x = x[mask]``, ``y -= y.mean()``) are allowed, and assignments
+    inside functions are not looked at. Code that does not parse is checked line by line."""
+    import ast
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:  # line by line: a top-level ``x = ...`` or ``y = ...`` that does not use itself
+        hits = set()
+        for m in re.finditer(r"^(x|y)\s*(?:,\s*(x|y)\s*)?=(?!=)(.*)$", code, re.MULTILINE):
+            for name in filter(None, (m.group(1), m.group(2))):
+                if not re.search(rf"\b{name}\b", m.group(3)):
+                    hits.add(name)
+        return sorted(hits)
+    found = set()
+
+    def uses(node, name):
+        return any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(node))
+
+    def targets(node):
+        return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in ("x", "y")}
+
+    def visit(body):
+        for st in body:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(st, ast.Assign):
+                for name in set().union(*(targets(t) for t in st.targets)):
+                    if not uses(st.value, name):
+                        found.add(name)
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                for name in targets(st.target):
+                    if not uses(st.value, name):
+                        found.add(name)
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
+                if isinstance(st, (ast.For, ast.AsyncFor)):
+                    found.update(targets(st.target))
+                if isinstance(st, (ast.With, ast.AsyncWith)):
+                    for item in st.items:
+                        if item.optional_vars is not None:
+                            found.update(targets(item.optional_vars))
+            for field in ("body", "orelse", "finalbody", "handlers"):
+                inner = getattr(st, field, None)
+                if inner:
+                    visit([h for h in inner if isinstance(h, ast.stmt)] +
+                          [b for h in inner if isinstance(h, ast.ExceptHandler) for b in h.body])
+
+    visit(tree.body)
+    return sorted(found)
+
+
+def data_summary(x: np.ndarray, y: np.ndarray) -> str:
+    return (f"x: {len(x)} values from {float(np.min(x)):.6g} to {float(np.max(x)):.6g}; "
+            f"y: from {float(np.min(y)):.6g} to {float(np.max(y)):.6g}")
+
+
 def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4, timeout: int = 30) -> int:
-    """The ``tool`` condition: the model may run code on the data before answering."""
+    """The ``tool`` condition: the model may run code on the data before answering.
+
+    Each reply may hold one code block. Code that assigns made-up values to x or y is not run (the
+    model is told why, and it counts as a run). A reply that already gives its ANSWER line next to
+    code gets that code run once and is then asked for its final line with the output in view. Earlier
+    replies and outputs go back into the prompt cut to ``TOOL_REPLY_CHARS`` and ``TOOL_OUTPUT_CHARS``;
+    if the server still refuses a prompt as too long, the model is asked for its final line."""
     done = done_ids(path)
     asked = 0
     for task in tasks:
@@ -324,35 +408,59 @@ def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4
         t0 = time.time()
         x, y = obs[task["experiment_id"]]
         text = public_view(dict(task)).get("prompt") or task.get("question")
-        base_prompt = TOOL.format(prompt=text, n=len(x), chars=4000, runs=runs)
-        history, executions = "", []
-        reply = ""
+        base_prompt = TOOL.format(prompt=text, n=len(x), summary=data_summary(x, y), chars=TOOL_OUTPUT_CHARS,
+                                  runs=runs)
+        history, executions, reply, overflow, ended = "", [], "", False, "no code"
         for k in range(1, runs + 2):
             prompt = base_prompt + history + (TOOL_NEXT.format(left=runs - len(executions)) if history else "")
-            reply = client(prompt)
+            try:
+                reply = client(prompt)
+            except RuntimeError as e:
+                if not CONTEXT_ERROR.search(str(e)):
+                    raise
+                overflow, ended = True, "context"
+                break
             code = extract_code(reply)
-            if has_answer_line(reply) and (code is None or len(executions) >= runs):
+            answered = has_answer_line(outside_code(reply))
+            if code is None:
+                ended = "answer" if answered else "no code"
                 break
-            if code is None or len(executions) >= runs:
+            if len(executions) >= runs:
+                ended = "runs used"
                 break
-            result = execute(code, x, y, timeout=timeout)
-            executions.append({"code": code, **result})
-            history += TOOL_TURN.format(k=k, reply=reply, output=result["output"])
+            names = overwritten_data(code)
+            result = ({"output": TOOL_REFUSED.format(names=" and ".join(names)), "status": "refused"} if names
+                      else execute(code, x, y, timeout=timeout, chars=TOOL_OUTPUT_CHARS))
+            executions.append({"code": code, **result, "overwrites": names})
+            history += TOOL_TURN.format(k=k, reply=reply[:TOOL_REPLY_CHARS] + (" ...(cut)" if len(reply) > TOOL_REPLY_CHARS
+                                                                                else ""), output=result["output"])
+            if answered:  # it answered before seeing this output: one more call, with the output in view
+                try:
+                    reply = client(base_prompt + history + TOOL_LAST)
+                    ended = "answer after output"
+                except RuntimeError as e:
+                    if not CONTEXT_ERROR.search(str(e)):
+                        raise
+                    overflow, ended, reply = True, "context", ""
+                break
+        final = outside_code(reply)
         row = {"id": task["id"], "template": task["template"], "experiment_id": task["experiment_id"],
-               "stopped": stop_reason(base), "answer_line": has_answer_line(reply), "forced": False,
+               "stopped": stop_reason(base), "answer_line": has_answer_line(final), "forced": False,
+               "ended": ended, "context_overflow": overflow,
                "code_runs": len(executions), "code_errors": sum(e["status"] != "ok" for e in executions),
-               "executions": executions}
-        answer = extract_answer(reply)
+               "code_refused": sum(e["status"] == "refused" for e in executions), "executions": executions}
+        answer = extract_answer(final) if row["answer_line"] else extract_answer(reply)
         if force is not None and not row["answer_line"]:
-            why = "cut at the token limit" if row["stopped"] == "length" else "no ANSWER line"
-            forced = force(FORCE.format(prompt=base_prompt + history, why=why, tail=reply[-3000:]))
-            row.update(forced=True, forced_reply=forced, forced_answer_line=has_answer_line(forced))
+            why = ("the conversation grew past the model's context" if overflow else
+                   "cut at the token limit" if row["stopped"] == "length" else "no ANSWER line")
+            forced = force(FORCE.format(prompt=base_prompt, why=why, tail=reply[-3000:]))
+            row.update(forced=True, forced_reply=forced, forced_answer_line=has_answer_line(outside_code(forced)))
             if row["forced_answer_line"]:
-                answer = extract_answer(forced)
+                answer = extract_answer(outside_code(forced))
         row.update(answer=answer, reply=reply, score=score(dict(task), answer), seconds=round(time.time() - t0, 3))
         append_jsonl(path, row)
         asked += 1
-        log(f"tool {asked}: {task['id']} -> {answer[:60]!r} ({len(executions)} code run(s))")
+        log(f"tool {asked}: {task['id']} -> {answer[:60]!r} ({len(executions)} code run(s), {ended})")
     return asked
 
 
@@ -436,6 +544,10 @@ def cmd_run(args) -> int:
             items = mine(limit(tasks))
             n = run_tool(items, ex13.observations(p["runs"], items), client_for("tool"), out, log, base,
                          forcing("tool"), runs=args.code_runs, timeout=args.code_timeout)
+        elif condition == "repeat":
+            items = mine(trial(tasks, args.repeat_items))
+            n = run_questions("repeat", items, ex13.observations(p["runs"], items), client_for("repeat"), out, log,
+                              base, forcing("repeat"), prompt_as="data")
         elif condition == "twin":
             items = mine(limit(twin_tasks(args.out)))
             n = run_questions("twin", items, ex13.observations(p["twin"], items), client_for("twin"), out, log,
@@ -546,6 +658,9 @@ def cmd_report(args) -> int:
             ex13.score_answers(tasks, curve)["templates"]}
     reference = {name: {t: (v["accuracy"] if isinstance(v, dict) else v) for t, v in r.items()}
                  for name, r in reference.items()}
+    family = [t for t in tasks if t["template"] == "law_family" and t.get("choices")]
+    if family:  # what a random choice among the families scores (the blind baseline can fall below it)
+        reference["chance (a random family)"] = {"law_family": float(np.mean([1 / len(t["choices"]) for t in family]))}
     for k, m in masks.items():
         reference["curve fitting (all families, AIC)"][k] = (
             float(np.mean([score(dict(t), curve[t["id"]]) for t, keep in zip(tasks, m) if keep and t["id"] in curve]))
@@ -581,13 +696,26 @@ def cmd_report(args) -> int:
                 entry["conditions"]["tool"].update(
                     code_runs=round(float(np.mean([r.get("code_runs", 0) for r in mine])), 2) if mine else 0.0,
                     with_code=sum(r.get("code_runs", 0) > 0 for r in mine),
-                    code_errors=sum(r.get("code_errors", 0) for r in mine))
+                    code_errors=sum(r.get("code_errors", 0) for r in mine),
+                    made_up_data=sum(any(overwritten_data(e.get("code", "")) for e in r.get("executions", []))
+                                     for r in mine),
+                    code_refused=sum(r.get("code_refused", 0) for r in mine),
+                    context_overflow=sum(bool(r.get("context_overflow")) for r in mine),
+                    distinct_answers={t: len({r["answer"] for r in mine if r["template"] == t}) for t in TEMPLATES})
         if "blind" in scores and "data" in scores:
             entry["conditions"]["data_minus_blind"] = interval(scores["data"] - scores["blind"], templates, clusters, n,
                                                                masks)
         if "tool" in scores and "data" in scores:
             entry["conditions"]["tool_minus_data"] = interval(scores["tool"] - scores["data"], templates, clusters, n,
                                                               masks)
+        repeat_rows = [r for r in merged(model_dir, "repeat") if r["id"] in set(ids)]
+        if repeat_rows and "data" in scores:
+            first = {r["id"]: r for r in merged(model_dir, "data")}
+            both = [(first[r["id"]], r) for r in repeat_rows if r["id"] in first]
+            entry["conditions"]["repeat"] = {
+                "items": len(both),
+                "same_answer": sum(a["answer"].strip() == b["answer"].strip() for a, b in both),
+                "same_score": sum(float(a.get("score", 0)) == float(b.get("score", 0)) for a, b in both)}
         twin_rows = merged(model_dir, "twin")
         if twin_rows and "data" in scores:
             twin = trial(twin_tasks(args.out), args.limit)
@@ -668,18 +796,32 @@ def markdown(report: Mapping[str, Any]) -> str:
     fmt_rows = [(m["model"], c, m["conditions"][c]) for m in report["models"].values()
                 for c in ("blind", "data", "tool") if c in m["conditions"]]
     if fmt_rows:
-        lines += ["", "Replies: with an ANSWER line; cut at the token limit; followed by a call for the final line "
-                  "(and how many of those gave it).", "",
-                  "| Model | Condition | Items | ANSWER line | Cut | Final-line call (gave it) |", "|---|---|---|---|---|---|"]
+        lines += ["", "Replies: items answered (an item never asked scores 0 above); with an ANSWER line; cut at "
+                  "the token limit; followed by a call for the final line (and how many of those gave it).", "",
+                  "| Model | Condition | Answered | ANSWER line | Cut | Final-line call (gave it) |", "|---|---|---|---|---|---|"]
         for name, c, v in fmt_rows:
-            lines.append(f"| {name} | {c} | {v['n']} | {v.get('answer_line', '')} | {v.get('cut', '')} | "
+            lines.append(f"| {name} | {c} | {v.get('answered', v['n'])} of {v['n']} | {v.get('answer_line', '')} | "
+                         f"{v.get('cut', '')} | "
                          f"{v.get('forced', '')} ({v.get('forced_answer_line', '')}) |")
     tools = [(m["model"], m["conditions"]["tool"]) for m in report["models"].values() if "tool" in m["conditions"]]
     if tools:
-        lines += ["", "Code use in the 'tool' condition:", "",
-                  "| Model | Items | Answered with code | Code runs per item | Runs that failed |", "|---|---|---|---|---|"]
+        lines += ["", "Code use in the 'tool' condition. *Made up data*: items where the model's code assigned "
+                  "its own values to x or y instead of using the measurements (such code is refused, and not run, "
+                  "since this check was added). *Distinct answers*: different answers per template; one answer "
+                  "for every item means the answers do not depend on the data.", "",
+                  "| Model | Items | Answered with code | Code runs per item | Runs that failed | Made up data | "
+                  "Refused | Context overflow | Distinct answers |", "|---|---|---|---|---|---|---|---|---|"]
         for name, v in tools:
-            lines.append(f"| {name} | {v['n']} | {v['with_code']} | {v['code_runs']:.2f} | {v['code_errors']} |")
+            distinct = ", ".join(f"{t} {k}" for t, k in (v.get("distinct_answers") or {}).items())
+            lines.append(f"| {name} | {v['n']} | {v['with_code']} | {v['code_runs']:.2f} | {v['code_errors']} | "
+                         f"{v.get('made_up_data', '')} | {v.get('code_refused', '')} | {v.get('context_overflow', '')} | "
+                         f"{distinct} |")
+    repeats = [(m["model"], m["conditions"]["repeat"]) for m in report["models"].values() if "repeat" in m["conditions"]]
+    if repeats:
+        lines += ["", "Repeatability: items asked a second time with the data prompt (same settings, another "
+                  "session).", "", "| Model | Items | Same answer | Same score |", "|---|---|---|---|"]
+        for name, v in repeats:
+            lines.append(f"| {name} | {v['items']} | {v['same_answer']} | {v['same_score']} |")
     twin = [(m["model"], m["conditions"]["twin"]) for m in report["models"].values() if "twin" in m["conditions"]]
     if twin:
         lines += ["", "## Twin (never published): data on the release minus data on the twin", "",
@@ -872,6 +1014,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="needed for the 'tool' condition: the model's code runs on this machine")
     r.add_argument("--code-runs", type=int, default=4, help="code runs per question in the 'tool' condition")
     r.add_argument("--code-timeout", type=int, default=30, help="seconds per code run")
+    r.add_argument("--repeat-items", type=int, default=REPEAT_ITEMS,
+                   help="items asked again with the data prompt in the 'repeat' condition")
     r.add_argument("--verbose", action="store_true")
     r.set_defaults(func=cmd_run)
 

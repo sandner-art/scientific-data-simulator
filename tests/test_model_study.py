@@ -245,3 +245,74 @@ def test_export_splits_public_and_private(study, tmp_path):
     assert "release/data/questions.parquet" in sums
     with pytest.raises(SystemExit):  # never into a folder that holds something
         ms.main(["export", "--out", study, "--to", to])
+
+
+def test_made_up_data_is_refused_and_an_early_answer_sees_its_output(study, tmp_path):
+    tasks = [t for t in ms.release_tasks(study) if t["template"] == "law_family"][:2]
+    obs = ms.ex13.observations(ms.paths(study)["runs"], tasks)
+    calls = []
+
+    def model(prompt):  # session 1's habit: make up x and y, with the ANSWER line inside the code
+        calls.append(prompt)
+        if "OUTPUT OF YOUR CODE" not in prompt:
+            return "```python\nx = np.linspace(0.5, 8, 40)\ny = 2 * x\nANSWER: power_law\n```"
+        if "No more code runs" in prompt:
+            return "The fit settles it.\nANSWER: logistic"
+        return "Now with the data.\n```python\nprint(len(x), float(y[0]))\n```\nANSWER: power_law"
+    path = str(tmp_path / "tool.jsonl")
+    assert ms.run_tool(tasks, obs, model, path, log=lambda m: None, force=model) == 2
+    rows = ms.read_jsonl(path)
+    for r in rows:
+        assert [e["status"] for e in r["executions"]] == ["refused", "ok"]
+        assert r["executions"][0]["overwrites"] == ["x", "y"] and "NOT RUN" in r["executions"][0]["output"]
+        assert r["code_refused"] == 1 and r["code_runs"] == 2 and r["ended"] == "answer after output"
+        assert r["answer"] == "logistic" and not r["forced"]  # the line inside the code never counted
+    assert "ALREADY LOADED" in calls[0] and "x: " in calls[0] and "never make up data" in calls[0]
+    assert len(calls) == 6  # three calls per item: made-up code, real code with an early answer, final line
+
+
+def test_a_prompt_past_the_context_asks_for_the_final_line(study, tmp_path):
+    tasks = [t for t in ms.release_tasks(study) if t["template"] == "extrapolation"][:1]
+    obs = ms.ex13.observations(ms.paths(study)["runs"], tasks)
+
+    def model(prompt):
+        if "Give your final answer now" in prompt:
+            assert "OUTPUT OF YOUR CODE" not in prompt  # the short prompt, without the long history
+            return "ANSWER: 1.5"
+        if "OUTPUT OF YOUR CODE" in prompt:
+            raise RuntimeError("HTTP 400: This model's maximum context length is 16384 tokens. However, ...")
+        return "```python\nprint(float(y.max()))\n```"
+    path = str(tmp_path / "tool.jsonl")
+    ms.run_tool(tasks, obs, model, path, log=lambda m: None, force=model)
+    (row,) = ms.read_jsonl(path)
+    assert row["context_overflow"] and row["ended"] == "context" and row["forced"] and row["answer"] == "1.5"
+
+    def broken(prompt):
+        raise RuntimeError("HTTP 500: server error")
+    with pytest.raises(RuntimeError):  # other server errors still stop the run
+        ms.run_tool(tasks, obs, broken, str(tmp_path / "other.jsonl"), log=lambda m: None)
+
+
+def test_overwritten_data_finds_made_up_arrays_only():
+    assert ms.overwritten_data("x = np.linspace(0.5, 8, 40)\ny = 2 * x + noise") == ["x", "y"]
+    assert ms.overwritten_data("x, y = make()") == ["x", "y"]
+    assert ms.overwritten_data("for y in range(3):\n    pass") == ["y"]
+    assert ms.overwritten_data("x = x[x > 1]\ny -= y.mean()\ny = y / y.max()") == []
+    assert ms.overwritten_data("def f(x, a):\n    x = a * x\n    return x\npopt, _ = curve_fit(f, x, y)") == []
+    assert ms.overwritten_data("x = np.linspace(0, 1, 9\ny = 3") == ["x", "y"]  # does not parse: line by line
+    assert ms.outside_code("a\n```python\nANSWER: 1\n```\nANSWER: 2").strip().endswith("ANSWER: 2")
+    assert not ms.has_answer_line(ms.outside_code("```python\nANSWER: 1\n```"))
+
+
+def test_repeat_and_the_report_columns(study, monkeypatch):
+    ask = oracle(study)
+    assert run(study, monkeypatch, ask, "--conditions", "data", "repeat", "--limit", "6", "--repeat-items", "3") == 0
+    rows = ms.merged(os.path.join(study, "models", "test_oracle-1"), "repeat")
+    assert len(rows) == 3 and all(r["score"] == 1.0 for r in rows)  # asked with the data prompt
+    assert ms.main(["report", "--out", study, "--limit", "6", "--bootstrap", "50"]) == 0
+    report = json.load(open(os.path.join(study, "report.json")))
+    assert report["models"]["test_oracle-1"]["conditions"]["repeat"] == {"items": 3, "same_answer": 3,
+                                                                         "same_score": 3}
+    assert 0 < report["reference"]["chance (a random family)"]["law_family"] < 0.5
+    md = open(os.path.join(study, "report.md")).read()
+    assert "Repeatability" in md and "chance (a random family)" in md and " of " in md

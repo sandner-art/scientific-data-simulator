@@ -360,7 +360,10 @@ Run with *Save Version*, *Save & Run All (Commit)*. **A committed run keeps its 
 by itself**, so the notebook stops asking after `STOP_AFTER_HOURS`, writes the report and ends; every
 answer is on disk as soon as it arrives. To continue, attach this output to the next session (*Add
 Input*, the notebook's own output) and run again: nothing is asked twice, even with another
-`PER_GPU`. `LIMIT = 20` makes a short trial (questions from runs spread over the design, 2 episodes).
+`PER_GPU`. `RERUN = ["tool"]` asks a condition again from scratch after a fix (the earlier answers are
+kept in `study/superseded/`). `LIMIT = 20` makes a short trial (questions from runs spread over the
+design, 2 episodes). The last cell writes `results.zip` (report and answers) and `call_logs.zip`: download
+those two files rather than the whole output.
 '''),
 ("code", r'''
 SDS_COMMIT = "main"      # scidatasim commit; pin it for the paper (the commit is recorded in the report)
@@ -375,6 +378,9 @@ MAX_TOKENS = 8192        # per reply (2048 cut most of Qwen3-4B's replies mid-re
 TEMPERATURE = 0.0
 STOP_AFTER_HOURS = 10.5  # stop asking then, so the session (12 h at most) ends by itself and keeps its output
 LIMIT = 0                # e.g. 20: a short trial
+RERUN = []               # e.g. ["tool"] after a fix: those answers from earlier sessions move to study/superseded/
+                         # (kept) and are asked again; once per condition and SDS_COMMIT, so a continuing session
+                         # with the same settings keeps what the first one asked
 OUT = "/kaggle/working"
 '''),
 ("code", r'''
@@ -396,6 +402,20 @@ earlier = glob.glob("/kaggle/input/**/study/study.json", recursive=True)
 if earlier and not os.path.exists(f"{study}/study.json"):  # an earlier session: its release and answers
     shutil.copytree(os.path.dirname(earlier[0]), study, dirs_exist_ok=True)
     print("continuing from", os.path.dirname(earlier[0]))
+marks = f"{study}/reruns.json"
+reruns = json.load(open(marks)) if os.path.exists(marks) else {}
+for c in RERUN:
+    if reruns.get(c) == commit:
+        continue  # already started again at this commit, in an earlier session: keep its answers
+    away = f"{study}/superseded/{c}-before-{commit[:12]}"
+    for f in glob.glob(f"{study}/models/*/{c}.*jsonl") + glob.glob(f"{study}/models/*/logs/{c}.*jsonl"):
+        dest = os.path.join(away, os.path.relpath(f, f"{study}/models"))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(f, dest)
+    reruns[c] = commit
+    print(f"{c}: earlier answers moved to {away}; asked again")
+if RERUN:
+    json.dump(reruns, open(marks, "w"), indent=1)
 tool = f"{sds}/tools/model_study.py"
 if not os.path.exists(f"{study}/study.json"):
     sh(f"{sys.executable} {tool} build --out {study}")
@@ -489,6 +509,24 @@ for model in MODELS:
 '''),
 ("code", r'''
 sh(f"{sys.executable} {tool} report --out {study}" + (f" --limit {LIMIT}" if LIMIT else ""))
+'''),
+("code", r'''
+# Two small zips to download instead of the whole output (Kaggle's download of many files often fails):
+# results.zip: the report, the study's settings and every answer and episode (superseded ones too);
+# call_logs.zip: each call.
+# Both hold model answers (the withheld tier): keep them private. The release itself stays in study/.
+import zipfile
+def pack(name, keep):
+    with zipfile.ZipFile(f"{OUT}/{name}", "w", zipfile.ZIP_DEFLATED) as z:
+        for root, _, files in os.walk(study):
+            for f in files:
+                rel = os.path.relpath(os.path.join(root, f), study)
+                if keep(rel.replace(os.sep, "/")):
+                    z.write(os.path.join(root, f), rel)
+    print(name, f"{os.path.getsize(f'{OUT}/{name}') / 1e6:.1f} MB")
+pack("results.zip", lambda r: r in ("report.md", "report.json", "study.json", "reruns.json")
+     or (r.startswith(("models/", "superseded/")) and "/logs/" not in r))
+pack("call_logs.zip", lambda r: r.startswith(("models/", "superseded/")) and "/logs/" in r)
 '''),
 ]
 
