@@ -245,7 +245,8 @@ if ENGINE == "vllm":
     if not os.path.exists("/tmp/vllm_venv/bin/vllm"):
         sh(f"{sys.executable} -m uv venv -q --python 3.12 /tmp/vllm_venv")
         sh(f"{sys.executable} -m uv pip install -q --python /tmp/vllm_venv/bin/python 'vllm=={VLLM_VERSION}'"
-           if VLLM_VERSION else f"{sys.executable} -m uv pip install -q --python /tmp/vllm_venv/bin/python vllm")
+           if VLLM_VERSION else f"{sys.executable} -m uv pip install -q --python /tmp/vllm_venv/bin/python vllm"
+       + (f"=={VLLM}" if VLLM else ""))
     version = subprocess.run(["/tmp/vllm_venv/bin/python", "-c", "import vllm; print(vllm.__version__)"],
                              capture_output=True, text=True).stdout.strip()
     memory = (f"--kv-cache-memory {int(KV_CACHE_GIB * 2 ** 30)}" if KV_CACHE_GIB
@@ -366,9 +367,10 @@ design, 2 episodes). The last cell writes `results.zip` (report and answers) and
 those two files rather than the whole output.
 '''),
 ("code", r'''
-SDS_COMMIT = "main"      # scidatasim commit; pin it for the paper (the commit is recorded in the report)
+SDS_COMMIT = "main"      # scidatasim commit; pin it when a study spans sessions (RERUN goes by the commit)
+VLLM = "0.35.0"          # the same server version in every session of a study; "" for the newest
 MODELS = ["microsoft/Phi-4-mini-instruct", "Qwen/Qwen3-4B-Instruct-2507"]   # one after another, each on both GPUs
-REVISIONS = {}           # model -> Hugging Face commit; missing: today's (recorded in study/models/*/model.json)
+REVISIONS = {}           # model -> Hugging Face commit; missing: the one an attached earlier session used, else today's
 CONDITIONS = ["blind", "data", "tool", "twin", "agent"]   # tool: the model runs Python on the data
 EPISODES = 24            # agent episodes per model (seeds 1000 ... 1023, the same for every model)
 PER_GPU = 8              # processes per GPU (the server batches their calls); shards i/(2*PER_GPU)
@@ -398,7 +400,13 @@ sh(f"git -C {sds} checkout -q {SDS_COMMIT}")
 commit = subprocess.run(["git", "-C", sds, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 sh(f"{sys.executable} -m pip install -q -e '{sds}[parquet]'")
 study = f"{OUT}/study"
-earlier = glob.glob("/kaggle/input/**/study/study.json", recursive=True)
+def answers_in(folder):
+    return sum(sum(1 for _ in open(f)) for f in glob.glob(f"{folder}/models/*/*.jsonl")) \
+        + len(glob.glob(f"{folder}/models/*/episodes/*.json"))
+earlier = sorted(glob.glob("/kaggle/input/**/study/study.json", recursive=True),
+                 key=lambda f: answers_in(os.path.dirname(f)), reverse=True)  # several attached: the fullest one
+for f in earlier:
+    print("attached:", os.path.dirname(f), answers_in(os.path.dirname(f)), "answers", json.load(open(f)).get("built"))
 if earlier and not os.path.exists(f"{study}/study.json"):  # an earlier session: its release and answers
     shutil.copytree(os.path.dirname(earlier[0]), study, dirs_exist_ok=True)
     print("continuing from", os.path.dirname(earlier[0]))
@@ -431,7 +439,9 @@ vllm = subprocess.run(["/tmp/vllm_venv/bin/python", "-c", "import vllm; print(vl
                       capture_output=True, text=True).stdout.strip()
 os.makedirs(f"{OUT}/logs", exist_ok=True)
 for model in MODELS:
-    REVISIONS[model] = REVISIONS.get(model) or HfApi().model_info(model).sha
+    before = f"{study}/models/{model.replace('/', '_')}/model.json"
+    used = json.load(open(before)).get("weights_revision") if os.path.exists(before) else None
+    REVISIONS[model] = REVISIONS.get(model) or used or HfApi().model_info(model).sha
     snapshot_download(model, revision=REVISIONS[model], local_dir=f"/tmp/models/{model.replace('/', '__')}")
 print("vLLM", vllm, "weights", REVISIONS)
 

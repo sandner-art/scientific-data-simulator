@@ -177,6 +177,29 @@ def extract_answer(reply: str) -> str:
     return found[-1].strip().strip("`*_ ").strip() if found else (reply or "")
 
 
+#: an answer that starts with a number, after an optional 'y =', 'y(11.75) =', 'approximately' or LaTeX
+LEADING_NUMBER = re.compile(r"^[\s$*`~≈\\(\[]*(?:(?:approximately|approx\.?|about|around)\s+)?"
+                            r"(?:[A-Za-z]\w*\s*(?:\([^)=]*\))?\s*(?:=|≈|:)\s*[\s$~≈]*)?"
+                            r"(?:\\boxed\{\s*)?([-+−]?(?:\d[\d,]*\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)(.*)$", re.DOTALL)
+
+
+def grade(task: Mapping[str, Any], answer: str) -> float:
+    """The release's own score, except that a numeric question needs an answer that starts with a
+    number. ``scidatasim.export.tasks.score`` takes the last number in any text, so a refusal such as
+    "I cannot provide a number ... at x = 8 ..." scored whenever 8 was within the tolerance."""
+    if task.get("answer_type") in ("number", "integer") and isinstance(answer, str):
+        m = LEADING_NUMBER.match(answer)
+        if not m:
+            return 0.0
+        if not re.match(r"\s*(?:\\times|[*×x]\s*10|\\cdot)", m.group(2)):  # 1.2 x 10^3 is left to the release's rule
+            answer = m.group(1).replace("−", "-").rstrip(",.")
+    return score(dict(task), answer)
+
+
+def gives_number(answer: str) -> bool:
+    return bool(LEADING_NUMBER.match(answer or ""))
+
+
 def read_jsonl(path: str) -> List[Dict[str, Any]]:
     if not os.path.isfile(path):
         return []
@@ -286,7 +309,7 @@ def run_questions(condition: str, tasks: Sequence[Mapping[str, Any]], obs, clien
             row.update(forced=True, forced_reply=forced, forced_answer_line=has_answer_line(forced))
             if row["forced_answer_line"]:
                 answer = extract_answer(forced)
-        row.update(answer=answer, reply=reply, score=score(dict(task), answer), seconds=round(time.time() - t0, 3))
+        row.update(answer=answer, reply=reply, score=grade(task, answer), seconds=round(time.time() - t0, 3))
         append_jsonl(path, row)
         asked += 1
         log(f"{condition} {asked}: {task['id']} -> {answer[:60]!r}{' (forced)' if row['forced'] else ''}")
@@ -397,7 +420,8 @@ def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4
 
     Each reply may hold one code block. Code that assigns made-up values to x or y is not run (the
     model is told why, and it counts as a run). A reply that already gives its ANSWER line next to
-    code gets that code run once and is then asked for its final line with the output in view. Earlier
+    code gets that code run; if it worked, the model is asked for its final line with the output in
+    view, and if it was refused or failed, the model may try again with the runs it has left. Earlier
     replies and outputs go back into the prompt cut to ``TOOL_REPLY_CHARS`` and ``TOOL_OUTPUT_CHARS``;
     if the server still refuses a prompt as too long, the model is asked for its final line."""
     done = done_ids(path)
@@ -412,7 +436,8 @@ def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4
                                   runs=runs)
         history, executions, reply, overflow, ended = "", [], "", False, "no code"
         for k in range(1, runs + 2):
-            prompt = base_prompt + history + (TOOL_NEXT.format(left=runs - len(executions)) if history else "")
+            left = runs - len(executions)
+            prompt = base_prompt + history + ((TOOL_NEXT.format(left=left) if left else TOOL_LAST) if history else "")
             try:
                 reply = client(prompt)
             except RuntimeError as e:
@@ -434,7 +459,7 @@ def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4
             executions.append({"code": code, **result, "overwrites": names})
             history += TOOL_TURN.format(k=k, reply=reply[:TOOL_REPLY_CHARS] + (" ...(cut)" if len(reply) > TOOL_REPLY_CHARS
                                                                                 else ""), output=result["output"])
-            if answered:  # it answered before seeing this output: one more call, with the output in view
+            if answered and result["status"] == "ok":  # it answered before seeing this output: show it, ask again
                 try:
                     reply = client(base_prompt + history + TOOL_LAST)
                     ended = "answer after output"
@@ -457,7 +482,7 @@ def run_tool(tasks, obs, client, path, log, base=None, force=None, runs: int = 4
             row.update(forced=True, forced_reply=forced, forced_answer_line=has_answer_line(outside_code(forced)))
             if row["forced_answer_line"]:
                 answer = extract_answer(outside_code(forced))
-        row.update(answer=answer, reply=reply, score=score(dict(task), answer), seconds=round(time.time() - t0, 3))
+        row.update(answer=answer, reply=reply, score=grade(task, answer), seconds=round(time.time() - t0, 3))
         append_jsonl(path, row)
         asked += 1
         log(f"tool {asked}: {task['id']} -> {answer[:60]!r} ({len(executions)} code run(s), {ended})")
@@ -500,6 +525,35 @@ def env_spec() -> Dict[str, Any]:
         return yaml_load(f)
 
 
+def provenance_of(info: Mapping[str, Any]) -> Dict[str, Any]:
+    return {k: info.get(k) for k in ("settings", "weights_revision", "note")}
+
+
+def record_model(model_dir: str, info: Mapping[str, Any], conditions: Sequence[str]) -> None:
+    """Write ``model.json``: this session's model, and under ``conditions`` which settings, weights
+    and server answered each condition (a list: a condition can span sessions). A later session
+    never relabels the answers of an earlier one."""
+    path = os.path.join(model_dir, "model.json")
+    known: Dict[str, List[Any]] = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        known = old.get("conditions") or {}
+        if "conditions" not in old:  # written before this record existed: it describes what is there
+            there = {condition_of(n) for n in os.listdir(model_dir) if n.endswith(".jsonl")}
+            if os.path.isdir(os.path.join(model_dir, "episodes")):
+                there.add("agent")
+            known = {c: [provenance_of(old)] for c in sorted(there)}
+    for c in conditions:
+        entry = json.loads(json.dumps(provenance_of(info), default=str))
+        if entry not in known.setdefault(c, []):
+            known[c].append(entry)
+    tmp = f"{path}.{os.getpid()}.part"  # the shards of a session write the same record at the same time
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({**info, "conditions": known}, f, indent=2, default=str)
+    os.replace(tmp, path)
+
+
 def cmd_run(args) -> int:
     p = paths(args.out)
     tasks = release_tasks(args.out)
@@ -513,8 +567,7 @@ def cmd_run(args) -> int:
             info["server"] = base.describe()
         except Exception as e:  # noqa: BLE001 - a description is a courtesy, not a requirement
             info["server"] = {"error": str(e)}
-    with open(os.path.join(model_dir, "model.json"), "w", encoding="utf-8") as f:
-        json.dump(info, f, indent=2, default=str)
+    record_model(model_dir, info, args.conditions)
     tag = "" if not args.shard else "." + args.shard.replace("/", "-of-")
 
     def client_for(condition, client=None, role=None):
@@ -585,7 +638,7 @@ def answers_of(rows: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
 
 def scores_for(tasks: Sequence[Mapping[str, Any]], answers: Mapping[str, Any]) -> np.ndarray:
     """0/1 per task in order; a missing answer scores 0."""
-    return np.array([float(t["id"] in answers and score(dict(t), answers[t["id"]])) for t in tasks])
+    return np.array([float(t["id"] in answers and grade(t, answers[t["id"]])) for t in tasks])
 
 
 #: items a solver without the law can pass (private labels from example 13's reference solvers):
@@ -675,7 +728,7 @@ def cmd_report(args) -> int:
             if os.path.isfile(os.path.join(model_dir, "model.json")) else {"model": name}
         entry: Dict[str, Any] = {"model": info.get("model", name), "settings": info.get("settings"),
                                  "weights_revision": info.get("weights_revision"), "note": info.get("note"),
-                                 "server": info.get("server"), "conditions": {}}
+                                 "server": info.get("server"), "answered_by": info.get("conditions"), "conditions": {}}
         scores: Dict[str, np.ndarray] = {}
         for condition in ("blind", "data", "tool"):
             rows = merged(model_dir, condition)
@@ -690,12 +743,16 @@ def cmd_report(args) -> int:
                 "cut": sum(r.get("stopped") == "length" for r in mine),
                 "forced": sum(bool(r.get("forced")) for r in mine),
                 "forced_answer_line": sum(bool(r.get("forced_answer_line")) for r in mine),
+                "no_number": sum(r["template"] == "extrapolation" and not gives_number(r["answer"]) for r in mine),
+                "distinct_replies": {t: len({r["reply"] for r in mine if r["template"] == t}) for t in TEMPLATES},
                 "seconds": round(sum(r.get("seconds", 0) for r in rows), 1),
                 "accuracy": interval(scores[condition], templates, clusters, n, masks)}
             if condition == "tool":
                 entry["conditions"]["tool"].update(
                     code_runs=round(float(np.mean([r.get("code_runs", 0) for r in mine])), 2) if mine else 0.0,
                     with_code=sum(r.get("code_runs", 0) > 0 for r in mine),
+                    after_ok_run=sum(any(e.get("status") == "ok" and not overwritten_data(e.get("code", ""))
+                                         for e in r.get("executions", [])) for r in mine),
                     code_errors=sum(r.get("code_errors", 0) for r in mine),
                     made_up_data=sum(any(overwritten_data(e.get("code", "")) for e in r.get("executions", []))
                                      for r in mine),
@@ -721,7 +778,7 @@ def cmd_report(args) -> int:
             twin = trial(twin_tasks(args.out), args.limit)
             pairs = pair_tasks(tasks, twin, p["runs"], p["twin"])
             twin_answers = answers_of(twin_rows)
-            twin_scores = {t["id"]: float(score(dict(t), twin_answers[t["id"]])) for t in twin if t["id"] in twin_answers}
+            twin_scores = {t["id"]: float(grade(t, twin_answers[t["id"]])) for t in twin if t["id"] in twin_answers}
             orig = dict(zip(ids, scores["data"]))
             clus = dict(zip(ids, clusters))
             try:
@@ -773,9 +830,14 @@ def markdown(report: Mapping[str, Any]) -> str:
     if report["models"]:
         listed = ["Models and settings:"]
         for m in report["models"].values():
-            rev = f" at {m['weights_revision'][:12]}" if m.get("weights_revision") else ""
-            listed.append(f"- {m['model']}{rev}: {json.dumps(m.get('settings') or {})}"
-                          + (f"; {m['note']}" if m.get("note") else ""))
+            groups: Dict[str, List[str]] = {}
+            for c, entries in (m.get("answered_by") or {"all conditions": [m]}).items():
+                for e in entries:
+                    rev = f" at {e['weights_revision'][:12]}" if e.get("weights_revision") else ""
+                    text = f"{rev}: {json.dumps(e.get('settings') or {})}" + (f"; {e['note']}" if e.get("note") else "")
+                    groups.setdefault(text, []).append(c)
+            for text, names in groups.items():
+                listed.append(f"- {m['model']} ({', '.join(names)}){text}")
         lines[4:4] = listed + [""]
     for name, r in report["reference"].items():
         cells = [f"{100 * r[t]:.1f}" if r.get(t) is not None else "" for t in TEMPLATES]
@@ -797,23 +859,28 @@ def markdown(report: Mapping[str, Any]) -> str:
                 for c in ("blind", "data", "tool") if c in m["conditions"]]
     if fmt_rows:
         lines += ["", "Replies: items answered (an item never asked scores 0 above); with an ANSWER line; cut at "
-                  "the token limit; followed by a call for the final line (and how many of those gave it).", "",
-                  "| Model | Condition | Answered | ANSWER line | Cut | Final-line call (gave it) |", "|---|---|---|---|---|---|"]
+                  "the token limit; followed by a call for the final line (and how many of those gave it); extrapolation "
+                  "questions answered without a number (scored 0); different replies per template (identical prompts "
+                  "with greedy decoding give one reply: count it as one observation of the model).", "",
+                  "| Model | Condition | Answered | ANSWER line | Cut | Final-line call (gave it) | No number | Different replies |",
+                  "|---|---|---|---|---|---|---|---|"]
         for name, c, v in fmt_rows:
             lines.append(f"| {name} | {c} | {v.get('answered', v['n'])} of {v['n']} | {v.get('answer_line', '')} | "
                          f"{v.get('cut', '')} | "
-                         f"{v.get('forced', '')} ({v.get('forced_answer_line', '')}) |")
+                         f"{v.get('forced', '')} ({v.get('forced_answer_line', '')}) | {v.get('no_number', '')} | "
+                         + ", ".join(f"{t} {k}" for t, k in (v.get("distinct_replies") or {}).items()) + " |")
     tools = [(m["model"], m["conditions"]["tool"]) for m in report["models"].values() if "tool" in m["conditions"]]
     if tools:
         lines += ["", "Code use in the 'tool' condition. *Made up data*: items where the model's code assigned "
                   "its own values to x or y instead of using the measurements (such code is refused, and not run, "
                   "since this check was added). *Distinct answers*: different answers per template; one answer "
                   "for every item means the answers do not depend on the data.", "",
-                  "| Model | Items | Answered with code | Code runs per item | Runs that failed | Made up data | "
-                  "Refused | Context overflow | Distinct answers |", "|---|---|---|---|---|---|---|---|---|"]
+                  "| Model | Items | Answered with code | After a run that worked on the data | Code runs per item | "
+                  "Runs that failed | Made up data | Refused | Context overflow | Distinct answers |",
+                  "|---|---|---|---|---|---|---|---|---|---|"]
         for name, v in tools:
             distinct = ", ".join(f"{t} {k}" for t, k in (v.get("distinct_answers") or {}).items())
-            lines.append(f"| {name} | {v['n']} | {v['with_code']} | {v['code_runs']:.2f} | {v['code_errors']} | "
+            lines.append(f"| {name} | {v['n']} | {v['with_code']} | {v.get('after_ok_run', '')} | {v['code_runs']:.2f} | {v['code_errors']} | "
                          f"{v.get('made_up_data', '')} | {v.get('code_refused', '')} | {v.get('context_overflow', '')} | "
                          f"{distinct} |")
     repeats = [(m["model"], m["conditions"]["repeat"]) for m in report["models"].values() if "repeat" in m["conditions"]]
@@ -905,7 +972,9 @@ def cmd_export(args) -> int:
     shutil.copytree(p["private"], os.path.join(priv, "release-private"))
     if os.path.isdir(p["models"]):
         shutil.copytree(p["models"], os.path.join(priv, "models"))
-    for name in ("study.json", "report.md", "report.json"):
+    if os.path.isdir(os.path.join(args.out, "superseded")):  # answers replaced by a rerun, kept as a record
+        shutil.copytree(os.path.join(args.out, "superseded"), os.path.join(priv, "superseded"))
+    for name in ("study.json", "report.md", "report.json", "reruns.json"):
         if os.path.exists(os.path.join(args.out, name)):
             shutil.copy2(os.path.join(args.out, name), os.path.join(priv, name))
     made = (f"Built {study.get('built', '?')} with scidatasim {study.get('scidatasim', '?')}: "
@@ -937,7 +1006,7 @@ Data: CC BY 4.0. Model outputs in the results come from models under their own l
     with open(os.path.join(priv, "README.md"), "w", encoding="utf-8") as f:
         f.write(f"""# {title}: withheld part (restricted access)
 
-The answer key, seeds and canary (`release-private/release.json`), the release's fresh twin (`release-private/twin/`), the leak audit, and every model answer, call log and agent episode (`models/`). {made}
+The answer key, seeds and canary (`release-private/release.json`), the release's fresh twin (`release-private/twin/`), the leak audit, and every model answer, call log and agent episode (`models/`; `superseded/` holds answers replaced by a rerun). {made}
 
 Do not publish until the public release is retired: these files contain the answers, and the twin is what makes later contamination tests possible. Reproduce the report with `python tools/model_study.py report --out <a folder holding release/ = release-private's parent layout>` or check single items against `release-private/answer_key.jsonl`.
 
@@ -952,7 +1021,8 @@ Do not publish until the public release is retired: these files contain the answ
         for name in files:
             public_hashes[_sha256(os.path.join(dirpath, name))] = os.path.relpath(os.path.join(dirpath, name), pub)
     withheld = [os.path.join(priv, "release-private", n) for n in ("answer_key.jsonl", "release.json", "audit.json")]
-    for sub_dir in (os.path.join(priv, "release-private", "twin"), os.path.join(priv, "models")):
+    for sub_dir in (os.path.join(priv, "release-private", "twin"), os.path.join(priv, "models"),
+                    os.path.join(priv, "superseded")):
         for dirpath, _, files in os.walk(sub_dir):
             withheld += [os.path.join(dirpath, n) for n in files]
     shared = sorted(public_hashes[h] for h in {_sha256(f) for f in withheld if os.path.isfile(f)} if h in public_hashes)

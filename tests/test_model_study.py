@@ -316,3 +316,46 @@ def test_repeat_and_the_report_columns(study, monkeypatch):
     assert 0 < report["reference"]["chance (a random family)"]["law_family"] < 0.5
     md = open(os.path.join(study, "report.md")).read()
     assert "Repeatability" in md and "chance (a random family)" in md and " of " in md
+
+
+def test_a_refusal_is_not_a_number(study):
+    task = {"answer_type": "number", "answer": 8.0, "tolerance": 0.3}
+    for text in ("8.1", "y = 8.1", "y(11.75) ≈ 8.1", "$8.1$", "\\boxed{8.1}", "8.1 (at x = 11.75)", "about 8.1",
+                 "8.1 ± 0.2"):
+        assert ms.grade(task, text) == 1.0, text
+    refusal = "I cannot provide a number without the data; it may exceed the last observed value at x = 8."
+    assert ms.score(dict(task), refusal) == 1.0  # the release's free-text rule takes the 8
+    assert ms.grade(task, refusal) == 0.0 and not ms.gives_number(refusal)
+    assert ms.grade({**task, "answer": 1200.0}, "1.2 x 10^3") == ms.score({**task, "answer": 1200.0}, "1.2 x 10^3")
+    assert ms.grade({**task, "answer": -1234.5}, "−1,234.5") == 1.0
+
+
+def test_a_later_session_does_not_relabel_earlier_answers(study, tmp_path):
+    d = str(tmp_path)
+    old = {"model": "m", "settings": {"temperature": 0.0}, "weights_revision": "aaa", "note": "server 1"}
+    json.dump(old, open(os.path.join(d, "model.json"), "w"))
+    for name in ("blind.1-of-2.jsonl", "data.1-of-2.jsonl"):
+        open(os.path.join(d, name), "w").write("{}\n")
+    for _ in range(2):  # two shards of the later session write the same record
+        ms.record_model(d, {**old, "weights_revision": "bbb", "note": "server 2"}, ["tool"])
+    got = json.load(open(os.path.join(d, "model.json")))["conditions"]
+    assert {c: [e["note"] for e in v] for c, v in got.items()} == {"blind": ["server 1"], "data": ["server 1"],
+                                                                  "tool": ["server 2"]}
+    ms.record_model(d, {**old, "note": "server 3"}, ["tool"])  # a condition continued elsewhere names both
+    assert len(json.load(open(os.path.join(d, "model.json")))["conditions"]["tool"]) == 2
+
+
+def test_refused_code_next_to_an_answer_can_be_tried_again(study, tmp_path):
+    tasks = [t for t in ms.release_tasks(study) if t["template"] == "extrapolation"][:1]
+    obs = ms.ex13.observations(ms.paths(study)["runs"], tasks)
+
+    def model(prompt):
+        if "NOT RUN" not in prompt:
+            return "```python\ny = 2 * x\nprint(y[-1])\n```\nANSWER: 16"
+        if "points" not in prompt.split("OUTPUT OF YOUR CODE ---")[-1]:
+            return "```python\nprint('points', len(y))\n```"
+        return "ANSWER: 2.5"
+    path = str(tmp_path / "tool.jsonl")
+    ms.run_tool(tasks, obs, model, path, log=lambda m: None, force=model)
+    (row,) = ms.read_jsonl(path)
+    assert [e["status"] for e in row["executions"]] == ["refused", "ok"] and row["answer"] == "2.5"

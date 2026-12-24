@@ -55,7 +55,9 @@ instead of a server; `--api-key-env NAME` reads a key from the environment and n
 
 - `study/study.json`: the release (runs, questions, SNR, replicates, scidatasim version).
 - `study/models/<model>/model.json`: the model name, weights revision, sampling settings, the
-  server's description (vLLM version, maximum context) and a free note (machine, dtype).
+  server's description (vLLM version, maximum context) and a free note (machine, dtype); under
+  `conditions`, which of these answered each condition, so a later session never relabels earlier
+  answers.
 - `study/models/<model>/<condition>[.<shard>].jsonl`: one line per answer, written as it arrives
   (reply, extracted answer, score, seconds). A run skips what is there, so sessions can stop and
   resume; a line cut by a kill is asked again.
@@ -68,22 +70,31 @@ instead of a server; `--api-key-env NAME` reads a key from the environment and n
 
 ## Reading the results
 
-- The `tool` condition of the first full run (December 2026) is void and was asked again. Both
-  models wrote code that made up its own data (`x = np.linspace(0.5, 8, 40)`, `y = 2.5 * x**1.3 +
-  noise`) instead of using the arrays they were given: Qwen3-4B in 289 of the 304 items where it
-  wrote code, Phi-4-mini in 215 of 216. They also put the ANSWER line inside the code, before any
-  output, and the harness took it. So every formula question got one answer (`1.2*x**1.5 + 3.0`
-  from Qwen, 102 times), and every extrapolation nearly one (`72.34`). Since then the prompt says
-  the arrays are loaded and summarises them; code that assigns made-up values to `x` or `y` is not
-  run (the model is told why; `overwritten_data`); an ANSWER line inside code does not count; a
-  reply that answers next to its code gets that code run once and is asked for its final line with
-  the output in view; earlier turns go back into the prompt cut to 2,000 characters each; and a
-  prompt the server refuses as too long ends in the call for the final line. The report counts,
-  per model, items with made-up data, refused runs, context overflows and distinct answers per
-  template (one answer for every item means the answers do not depend on the data). With small
-  models, making up data when given a tool is a finding in itself; the first run's answers are kept
-  in `study/superseded/`.
-
+- The `tool` condition of the first full run (December 2026) is void and was asked again. The models
+  wrote code that made up its own data (`x = np.linspace(0.5, 8, 40)`, `y = 2.5 * x**1.3 + noise`)
+  instead of using the arrays they were given, and put the ANSWER line inside the code, before any
+  output; the harness took it. Part of the fault was ours: the prompt named the arrays but showed
+  nothing of them, so all 108 formula questions were the same text, and so were all 108
+  extrapolations. With greedy decoding the same text gives the same first reply: `1.2*x**1.5 + 3.0`
+  from Qwen 102 times is **one** observation, not 102. Only the family questions differ (their choice
+  lists); there Qwen3-4B made up data in 85 of 103 items and Phi-4-mini in 107 of 108.
+- Since then the prompt says the arrays are loaded and gives their ranges, so every item is its own
+  text; code that assigns made-up values to `x` or `y` is not run (the model is told why;
+  `overwritten_data`); an ANSWER line inside code does not count; a reply that answers next to its
+  code gets that code run and, if it worked, is asked for its final line with the output in view (if
+  it was refused or failed, the model may try again); earlier turns go back into the prompt cut to
+  2,000 characters each; and a prompt the server refuses as too long ends in the call for the final
+  line. The report counts, per model, answers given after a run that worked on the data, items with
+  made-up data, refused runs, context overflows and different answers per template.
+- `blind` has the same limit by design: its formula and extrapolation questions are one text each. Its
+  score there is how often one fixed answer happens to fit the 108 laws. The report's column
+  *different replies* shows how many replies stand behind a score.
+- A numeric question needs an answer that starts with a number (`grade`). The release's own rule takes
+  the last number in any text, and Phi-4-mini's single blind reply, "I cannot provide a specific
+  number ... the last observed value at x = 8 ...", scored 8.3 % that way. The rule was changed after
+  the first full run and is applied to all conditions in the report: Phi's blind extrapolation goes
+  from 8.3 to 0 %, its `data − blind` from −1.9 to +6.5; no other extrapolation score changes.
+- Chance on the family questions is 25 %: each offers four of the nine families.
 - The answer format: models may reason, and the last line `ANSWER: ...` is scored with the
   release's own rules (formulas over the data range and half of it beyond; numbers within the
   stated tolerance; choices by name). Models do not know the token limit and do not budget for
@@ -102,7 +113,7 @@ instead of a server; `--api-key-env NAME` reads a key from the environment and n
   design; the first N questions would come from one or two laws.
 - The blind baseline learns each answer from the other answers; on families that are balanced
   across the release it always picks another family and scores 0. The *chance* row gives what a
-  random choice among the families scores.
+  random choice among the four offered scores.
 - The twin gap must be null: neither set was published. A significant gap here would mean the
   test, not the model, is off.
 - `matches_textbook` applies only to episodes whose counterfactual law differs from its textbook
